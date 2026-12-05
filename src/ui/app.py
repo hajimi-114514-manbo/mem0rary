@@ -271,7 +271,7 @@ class HarnessWindow(QMainWindow):
     # Must be >= GlassBackdrop.OUTLINE_RING, otherwise the shadow ring is
     # clipped away and only a hard 1px line remains.
     # opacity the window settles at while being dragged
-    DRAG_OPACITY = 0.30
+    DRAG_OPACITY = 0.50
 
     # Not applied. Window-level alpha (LWA_ALPHA) requires a layered window, and
     # a layered window cannot have a dark title bar on a light system theme.

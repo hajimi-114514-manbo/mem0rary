@@ -263,7 +263,35 @@ def _same_value(a, b):
     return norm(a) == norm(b)
 
 
-def write_decision(topic, value, supersedes=None, topic_key=None, event=None):
+# --------------------------------------------------------------- provenance
+#
+# Why this exists: strength measures "how often this was recalled", not "how
+# true it is". A value dreamed five times from stale context looks identical to
+# one the user stated once. The two must be tracked separately -- the review made
+# exactly this point.
+#
+# These weights are engineering parameters, not probabilities. They exist so that
+# a conflict between an explicit user statement and a model inference resolves
+# the same way every time, without asking a model to arbitrate.
+SOURCE_WEIGHTS = {
+    "explicit_user": 1.00,   # user said it directly
+    "tool_read": 0.95,       # read from a file or command output
+    "multi_evidence": 0.85,  # several independent events agree
+    "dream": 0.65,           # extracted by the consolidation pass
+    "inferred": 0.40,        # model's own conclusion
+}
+
+# Values at or above this are allowed to supersede an existing row on their own.
+# Below it, a differing value goes to review instead of being applied.
+AUTHORITY_THRESHOLD = 0.85
+
+
+def source_confidence(source_type):
+    return SOURCE_WEIGHTS.get(source_type, 0.40)
+
+
+def write_decision(topic, value, supersedes=None, topic_key=None, event=None,
+                   source_type="inferred", evidence=None, confidence=None):
     """Granularity rule: one topic_key = one coverable dimension.
 
     Supersede resolution is deterministic:
@@ -297,11 +325,28 @@ def write_decision(topic, value, supersedes=None, topic_key=None, event=None):
             same.sort(key=lambda kv: kv[1].get("ts", ""))
             target = same[-1][0]
 
-    # idempotent: unchanged value creates no new row
+    conf = source_confidence(source_type) if confidence is None else float(confidence)
+
+    # unchanged value creates no new row -- but a higher-confidence source should
+    # still upgrade the existing row's provenance. A dream extraction that later
+    # gets confirmed by the user must not keep looking like a guess.
     if target and _same_value(data[target].get("value", ""), value):
+        row = data[target]
+        if source_type and conf > float(row.get("confidence") or 0):
+            row["source_type"] = source_type
+            row["confidence"] = round(conf, 2)
+            row["last_verified_at"] = ts
+            ev = row.setdefault("verified_by", [])
+            if evidence and evidence not in ev:
+                ev.append(str(evidence)[:80])
+                row["verified_by"] = ev[-5:]
+            save_decisions(data)
         return target, None
 
-    entry = {"topic": topic, "value": value, "status": "active", "ts": ts}
+    entry = {"topic": topic, "value": value, "status": "active", "ts": ts,
+             "source_type": source_type,
+             "confidence": round(conf, 2),
+             "verification_status": "unverified"}
     if tkey:
         entry["topic_key"] = tkey
     if event:
@@ -309,10 +354,15 @@ def write_decision(topic, value, supersedes=None, topic_key=None, event=None):
         # derived from it. Keeping this on the decision lets retrieval match
         # "退款联调" instead of "Dec 4" -- the latter returns nothing useful.
         entry["event"] = str(event)[:60]
+    if evidence:
+        # the pointer back to L2. Without it a decision cannot be audited: you
+        # can see the conclusion but not what it was drawn from.
+        entry["evidence"] = str(evidence)[:120]
     if target:
         entry["supersedes"] = target
         data[target]["status"] = "superseded"
         data[target]["by"] = did
+        entry["superseded_confidence"] = data[target].get("confidence")
     data[did] = entry
     save_decisions(data)
     return did, target
@@ -384,7 +434,8 @@ def save_facts(data):
 FACT_HISTORY_MAX = 10
 
 
-def write_fact(key, value, source=None):
+def write_fact(key, value, source=None, source_type="inferred",
+               evidence=None):
     """Write one fact, keeping the old value in a history list.
 
     Decisions have a status machine (active / superseded / duplicate / reverted)
@@ -402,15 +453,29 @@ def write_fact(key, value, source=None):
     ts = datetime.now().strftime("%m-%d %H:%M")
     prev = data.get(key)
 
-    entry = {"value": value, "ts": ts}
+    conf = source_confidence(source_type)
+    entry = {"value": value, "ts": ts,
+             "source_type": source_type,
+             "confidence": round(conf, 2)}
+    if evidence:
+        entry["evidence"] = str(evidence)[:120]
     if prev:
         # only record a history step when the value actually changed
         if _same_value(prev.get("value", ""), value):
+            # same value, stronger source: upgrade the provenance in place so a
+            # user-confirmed fact stops looking like a dream inference
+            if conf > float(prev.get("confidence") or 0):
+                prev["source_type"] = source_type
+                prev["confidence"] = round(conf, 2)
+                prev["last_verified_at"] = ts
+                save_facts(data)
             return key
         hist = list(prev.get("history") or [])
         hist.append({"value": prev.get("value", ""),
                      "ts": prev.get("ts", ""),
-                     "replaced": ts})
+                     "replaced": ts,
+                     "source_type": prev.get("source_type", "unknown"),
+                     "confidence": prev.get("confidence")})
         entry["history"] = hist[-FACT_HISTORY_MAX:]
         if prev.get("verified"):
             entry["verified"] = prev.get("verified")

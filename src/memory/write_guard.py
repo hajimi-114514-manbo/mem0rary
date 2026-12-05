@@ -303,7 +303,12 @@ def approve_review(index, topic_key=None, topic=None, value=None):
     if verdict["verdict"] in ("reject", "review"):
         return None, "仍不合规：%s" % "; ".join(verdict["reasons"])
 
-    did, sup = m4.write_decision(tpc, val, topic_key=verdict["key"])
+    # approved by a human, so this is as authoritative as a direct statement.
+    # Marking it explicit_user lets a later dream extraction that disagrees go to
+    # review instead of silently overwriting something the user confirmed.
+    did, sup = m4.write_decision(tpc, val, topic_key=verdict["key"],
+                                 source_type="explicit_user",
+                                 evidence="approved from review queue")
     q.pop(index)
     _save(REVIEWS, q)
     return {"id": did, "superseded": sup, "key": verdict["key"]}, None

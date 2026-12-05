@@ -97,7 +97,8 @@ def _build_event_seqs(raw_text, decisions):
     return seqs
 
 
-def _classify_change(key, value, topic, event_seqs, processed, fresh_blocks):
+def _classify_change(key, value, topic, event_seqs, processed, fresh_blocks,
+                     source_type="dream"):
     """Decide what a dream extraction should do.
 
     Returns {action, reason, current}.
@@ -143,9 +144,23 @@ def _classify_change(key, value, topic, event_seqs, processed, fresh_blocks):
                 "reason": "现值不在事件流中，新值位于第 %d 块" % sv,
                 "current": cur_val}
 
+    # A later position is necessary but not sufficient: the incoming claim also
+    # has to be authoritative enough to overwrite an existing one. A model
+    # inference landing later than an explicit user statement is still weaker,
+    # and overwriting on position alone would let a guess erase a fact.
+    new_conf = m4.source_confidence(source_type)
+    cur_conf = float(cur.get("confidence") or m4.source_confidence(
+        cur.get("source_type", "inferred")))
+
     if sv > sc:
-        return {"action": ACTION_UPDATE,
-                "reason": "新值(第%d块)晚于现值(第%d块)" % (sv, sc),
+        if new_conf >= m4.AUTHORITY_THRESHOLD or new_conf >= cur_conf:
+            return {"action": ACTION_UPDATE,
+                    "reason": "新值(第%d块)晚于现值(第%d块)，来源 %s"
+                              % (sv, sc, source_type),
+                    "current": cur_val}
+        return {"action": ACTION_CONFLICT,
+                "reason": "新值更晚但来源较弱(%s %.2f < 现值 %.2f)"
+                          % (source_type, new_conf, cur_conf),
                 "current": cur_val}
 
     if sv < sc:
@@ -467,12 +482,15 @@ def run_dream(force=False, trigger_events=DEFAULT_TRIGGER_EVENTS,
         # "Authoritative" is decided deterministically from provenance and the
         # event's position in the log -- never by asking the model again.
         proposal = _classify_change(verdict["key"], value, topic,
-                                    event_seqs, processed, fresh_blocks)
+                                    event_seqs, processed, fresh_blocks,
+                                    source_type="dream")
         action = proposal["action"]
 
         if action == "new":
             did, superseded = m4.write_decision(
-                topic, value, topic_key=verdict["key"])
+                topic, value, topic_key=verdict["key"],
+                source_type="dream",
+                evidence="events up to block %d" % (processed + fresh_blocks))
             applied_d.append((did, verdict["key"], value, superseded))
 
         elif action == "confirm":
@@ -480,7 +498,9 @@ def run_dream(force=False, trigger_events=DEFAULT_TRIGGER_EVENTS,
 
         elif action == "update":
             did, superseded = m4.write_decision(
-                topic, value, topic_key=verdict["key"])
+                topic, value, topic_key=verdict["key"],
+                source_type="dream",
+                evidence="events up to block %d" % (processed + fresh_blocks))
             applied_d.append((did, verdict["key"], value, superseded))
 
         elif action == "conflict":
@@ -504,7 +524,8 @@ def run_dream(force=False, trigger_events=DEFAULT_TRIGGER_EVENTS,
         v = (fa.get("value") or "").strip()
         if not k or not v:
             continue
-        m4.write_fact(k, v)
+        m4.write_fact(k, v, source_type="dream",
+                      evidence="events up to block %d" % (processed + fresh_blocks))
         applied_f.append((k, v))
 
     if new_state.get("task") or new_state.get("next"):
