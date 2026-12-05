@@ -908,6 +908,17 @@ def rebuild_index():
         tags = ",".join(_tags(k + " " + str(v.get("value", ""))))
         lines.append("%s | key:- | tags:%s" % (head, tags))
 
+    # Retrieval hints join the index as their own lines, shaped
+    # [H-0001->D-0007]. A hit resolves to the source decision, and only the
+    # decision's text is ever injected -- the hint is a door, not a fact.
+    try:
+        import hints as _hints
+        _hints.set_session(_ACTIVE_SESSION)
+        for hl in _hints.hint_index_lines():
+            lines.append(hl)
+    except Exception:
+        pass
+
     with open(INDEX_MD, "w", encoding="utf-8", newline="\n") as f:
         f.write("\n".join(lines) + "\n")
     return INDEX_MD
@@ -1094,6 +1105,10 @@ def resolve(line, with_evidence=True):
 # default so there is headroom to grow before the window is at risk.
 CHUNK_ROOT_MAX = 5          # absolute ceiling for retrieval
 CHUNK_ROOT_DEFAULT = 3      # what a normal turn uses
+# A hint match is weaker evidence than a literal match: the hint is a guess at
+# how someone might phrase the question, so it scores below the real text.
+HINT_DISCOUNT = 0.6
+
 CHUNK_VALUE_CAP = 80        # per-dimension text (raised from 60 at 6K)
 CHUNK_TOTAL_CAP = 480       # one chunk never exceeds this
 
@@ -1180,13 +1195,20 @@ def build_chunks(query, max_roots=CHUNK_ROOT_MAX, extra_lines=None):
         # carry the summed relevance out so a cross-scope merge can rank by
         # actual match quality instead of by scope alone
         agg = {"keyword": 0.0, "event_anchor": 0.0}
+        via = []
         for it in items:
             for k, v in (it.get("parts") or {}).items():
-                agg[k] = agg.get(k, 0.0) + v
+                # parts must stay numeric; anything non-numeric is metadata and
+                # would break the sum (a via_hint string did exactly that)
+                if isinstance(v, (int, float)):
+                    agg[k] = agg.get(k, 0.0) + float(v)
+            if it.get("via_hint"):
+                via.append(it["via_hint"])
         chunks.append({"root": root, "text": text,
                        "dims": len(parts), "ids": ids,
                        "score": sum(i["score"] for i in items),
-                       "parts": agg})
+                       "parts": agg,
+                       "via_hints": via})
     return chunks
 
 
@@ -1211,6 +1233,30 @@ def _matched_rows(query, extra_lines=None):
         # any scope prefix: D- session, G- global, P- project. Hardcoding D- made
         # every Global row invisible to retrieval (verified: [G-0001] matched
         # nothing, so a query for its own topic returned zero chunks).
+        # hint line: [H-0001->D-0007] ... -- follow the arrow to the decision.
+        # The hint's own text is never returned; scoring is discounted because a
+        # hint is a guess about how someone might ask, not the fact itself.
+        mh = re.match(r"^\[(H-\d+)->([DGP]-\d+)\]", line)
+        if mh:
+            hid, src_id = mh.group(1), mh.group(2)
+            d = dec.get(src_id)
+            if not d or d.get("status") != "active":
+                continue
+            kw = float(h["score"]) * HINT_DISCOUNT
+            ev_bonus = 2.0 * float(h.get("ev", 0))
+            rows.append({
+                "id": src_id,
+                "topic": d.get("topic", ""),
+                "topic_key": d.get("topic_key", ""),
+                "value": d.get("value", ""),
+                "event": d.get("event", ""),
+                "score": kw + ev_bonus,
+                "parts": {"keyword": kw, "event_anchor": ev_bonus},
+                "via_hint": hid,
+                "order": order,
+            })
+            continue
+
         m = re.match(r"^\[([DGP]-\d+)\]", line)
         if m:
             d = dec.get(m.group(1))
@@ -1464,6 +1510,14 @@ def build_scoped_chunks(query, session_id=None, include_global=True,
             continue
         try:
             with store.activate():
+                # hints live in the same scope; bind them before building the
+                # index view, otherwise a query in session B would consult the
+                # hint file of whichever session happened to be bound last
+                try:
+                    import hints as _h
+                    _h.set_session(store.scope_id)
+                except Exception:
+                    pass
                 for ch in build_chunks(query, max_roots=max_roots):
                     ch = dict(ch)
                     ch["scope"] = scope

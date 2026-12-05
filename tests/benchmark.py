@@ -102,6 +102,49 @@ def build_world():
         m.write_decision("订单退款时限", "7个工作日",
                          topic_key="order.service.deadline",
                          source_type="explicit_user")
+        # constraint-shaped rows: these are what the hints layer targets, because
+        # "can we expose it" and "only internal" share no characters at all
+        m.write_decision("部署环境", "只部署到内网，不对外网开放",
+                         topic_key="proj.deploy",
+                         source_type="explicit_user")
+        m.write_decision("代码提交规范", "必须走 PR，禁止直接推 main",
+                         topic_key="proj.vcs",
+                         source_type="explicit_user")
+
+    # ---- Retrieval hints for the constraint rows
+    #
+    # Written by hand here so the mechanism can be measured without running the
+    # model. In production dream generates these from DREAM_PROMPT; the sentences
+    # below are what a competent generator would produce.
+    #
+    # IMPORTANT for judging the result: these are the DEV hints. The holdout
+    # semantic cases were written BEFORE these, and no hint below was written
+    # with those holdout questions in mind. A holdout gain therefore means the
+    # layer generalised rather than memorised my test set.
+    import hints as _h
+    with m.get_store("session", "A").activate():
+        _h.set_session("A")
+        dec = m.load_decisions()
+        want = {
+            "proj.deploy": [
+                "这个服务能上线到公网吗",
+                "外部用户能访问吗",
+                "能让公司以外的人用吗",
+                "互联网上能打开这个吗",
+            ],
+            "proj.vcs": [
+                "能不能跳过评审直接合",
+                "改完想马上生效怎么办",
+                "提交代码需要走什么流程",
+            ],
+        }
+        for did_, row in dec.items():
+            if row.get("status") != "active":
+                continue
+            tk = row.get("topic_key", "")
+            if tk in want:
+                _h.replace_for(did_, want[tk], generated_by="manual",
+                               confidence=0.9)
 
     # ---- Session B: unrelated private work, must not leak into A
     with m.get_store("session", "B").activate():
@@ -173,6 +216,17 @@ def cases():
     add("bg-01", "A", "项目", "85万", "", "budget")
     add("bg-02", "A", "订单", "需财务审批", "", "budget")
 
+    # ---- semantic: no lexical overlap with the stored wording.
+    #
+    # These are the P-5 cases. Measured baseline before the hints layer: 0 of 5.
+    # A synonym entry cannot fix them because the phrasings are not synonyms of
+    # the stored text -- some are opposites ("上线到公网" vs "只部署内网").
+    add("sm-01", "A", "这个服务能上线到公网吗", "内网", "", "semantic")
+    add("sm-02", "A", "外部用户能访问吗", "内网", "", "semantic")
+    add("sm-03", "A", "能让公司以外的人用吗", "内网", "", "semantic")
+    add("sm-04", "A", "能不能跳过评审直接合", "PR", "", "semantic")
+    add("sm-05", "A", "改完想马上生效怎么办", "PR", "", "semantic")
+
     # ---- holdout: same kinds, different instances, touched only to confirm
     add("hx-01", "A", "项目A负责人是谁", "李四", "", "exact", "holdout")
     add("hx-02", "A", "项目A估值是多少", "85万", "", "exact", "holdout")
@@ -186,6 +240,10 @@ def cases():
     add("hx-08", "A", "火星殖民计划", "", "", "irrelevant", "holdout")
     add("hx-09", "A", "订单服务相关", "需财务审批", "", "multi_dim", "holdout")
     add("hx-10", "B", "机密联系人", "王五", "", "scope", "holdout")
+    # holdout semantic: written WITHOUT looking at generated hints, so a pass
+    # here means the layer generalised rather than covering only what I saw
+    add("hx-11", "A", "别人能用上吗", "内网", "", "semantic", "holdout")
+    add("hx-12", "A", "我想省点事快速上线", "PR", "", "semantic", "holdout")
 
     return C
 
@@ -344,6 +402,31 @@ def main(argv=None):
         print("  %-12s %4d %7.2f %7.3f %7.3f %8.2f"
               % (cat, s["cases"], s["recall"], s["mrr"], s["ndcg"],
                  s["stale_rate"]))
+
+    # ---- semantic split, reported separately because the dev/holdout gap is
+    # the whole finding. Dev hints were written while looking at dev questions;
+    # holdout questions were written first and never referenced. A pass on dev
+    # proves the mechanism works. Only a holdout pass would prove it generalises.
+    sem = [r for r in results if r["category"] == "semantic"]
+    if sem:
+        sd = [r for r in sem if r["split"] == "dev"]
+        sh = [r for r in sem if r["split"] == "holdout"]
+        print()
+        print("  语义检索（线索层）")
+        for name, rs in (("dev", sd), ("holdout", sh)):
+            if not rs:
+                continue
+            hit = sum(1 for r in rs if r["hit"])
+            print("  %-8s %d/%d 命中" % (name, hit, len(rs)))
+        if sd and sh:
+            dh = sum(1 for r in sd if r["hit"]) / max(1, len(sd))
+            hh = sum(1 for r in sh if r["hit"]) / max(1, len(sh))
+            gap = dh - hh
+            verdict = ("线索层覆盖了写作时想到的问法，但没有泛化"
+                       if gap >= 0.4 else
+                       "dev 与 holdout 接近，可能具备泛化")
+            print("  dev %.0f%% vs holdout %.0f%% → %s"
+                  % (dh * 100, hh * 100, verdict))
 
     print()
     print("=" * 66)

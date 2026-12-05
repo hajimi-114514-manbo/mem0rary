@@ -268,10 +268,18 @@ DREAM_PROMPT = """你是记忆整理器。任务分两步：提取新信息，�
 重要：只提取"当前仍然有效"的结论。如果对话里同一主题出现过多次（例如预算先 50 万后改成 60 万），
 只保留最后的那个值，绝对不要把已被覆盖的旧值当作新信息提取出来。
 
+第三步 检索线索：为「约束型」决策生成用户可能用来提问的问句。
+- 只对规则/限制/偏好类做，不对数值/日期类做（"预算 85 万"问法有限）。
+- 每条 2-3 句，必须用与原文【完全不同的措辞】，不要复述原文。
+- 覆盖不同角度：能不能做、是否被允许、边界在哪、需要走什么流程。
+- 用户不会用你存东西时的措辞来提问，这是这一步存在的全部理由。
+- hints 里的 key 用 decisions 里的 topic_key。
+
 输出严格 JSON，无解释无代码块：
 {"decisions":[{"topic_key":"projectA.budget","topic":"项目A预算","value":"30万"}],
  "facts":[{"key":"名称","value":"内容"}],
  "state":{"task":"","next":""},
+ "hints":[{"topic_key":"projectA.deploy","questions":["这个能对外访问吗？","外部用户能用吗？"]}],
  "merge_suggestions":[{"keep":"D-0003","drop":["D-0002"],"reason":"同为项目A预算维度"}]}
 
 没有对应内容就给空数组。
@@ -519,6 +527,7 @@ def run_dream(force=False, trigger_events=DEFAULT_TRIGGER_EVENTS,
     new_dec = parsed.get("decisions") or []
     new_facts = parsed.get("facts") or []
     new_state = parsed.get("state") or {}
+    new_hints = parsed.get("hints") or []
 
     # Where each extracted value sits in the consumed event text. This is what
     # turns "values differ" into "the new one is later" (a real update) or
@@ -631,6 +640,39 @@ def run_dream(force=False, trigger_events=DEFAULT_TRIGGER_EVENTS,
                       evidence="events up to block %d" % (processed + fresh_blocks))
         applied_f.append((k, v))
 
+    # Attach retrieval hints to the matching decision.
+    #
+    # This is the P-5 layer: a user will not phrase a question with the words the
+    # memory was recorded in, and some phrasings are semantic opposites ("上线到
+    # 公网" vs "只部署内网") so a synonym entry would be wrong. Dream writes down
+    # the likely questions ahead of time; they live in their own file, match by
+    # ordinary substring, and only ever point AT a decision.
+    applied_h = []
+    try:
+        import hints as _hints
+        _hints.set_session(m4._ACTIVE_SESSION)
+        for item in new_hints:
+            tkey = (item.get("topic_key") or "").strip()
+            qs = item.get("questions") or []
+            if not tkey or not qs:
+                continue
+            norm = m4.normalize_topic_key(tkey)
+            target_id = None
+            for did_, row in m4.load_decisions().items():
+                if row.get("status") != "active":
+                    continue
+                if m4.normalize_topic_key(row.get("topic_key", "")) == norm:
+                    target_id = did_
+                    break
+            if not target_id:
+                continue
+            ids = _hints.replace_for(target_id, qs, generated_by="dream",
+                                     confidence=0.65)
+            if ids:
+                applied_h.extend((target_id, hid) for hid in ids)
+    except Exception:
+        pass
+
     if new_state.get("task") or new_state.get("next"):
         m4.set_state(task=new_state.get("task"), nxt=new_state.get("next"))
 
@@ -651,6 +693,8 @@ def run_dream(force=False, trigger_events=DEFAULT_TRIGGER_EVENTS,
             f.write("- 确认 %s = %s（与现值一致）\n" % (key, val))
         for key, val, keep, why in conflicts_d:
             f.write("- 待审 %s = %s（现值 %s，%s）\n" % (key, val, keep, why))
+        for did_, hid in applied_h:
+            f.write("- 线索 %s -> %s\n" % (hid, did_))
         for key, val, keep, why in skipped_d:
             f.write("- 跳过 %s = %s（现值 %s，%s）\n" % (key, val, keep, why))
         for topic, value, reasons in rejected_d:
