@@ -71,6 +71,7 @@ class ChatView(QWebEngineView):
         self._items = []            # list of (role, markdown_text)
         # work that arrived before the page was ready, replayed on load
         self._pending_streams = []
+        self._dom_count = 0        # how many _items are already in the DOM
         self._live = ""             # in-progress assistant text
         self._thinking = None       # in-progress reasoning text
         self._think_open = False
@@ -95,6 +96,8 @@ class ChatView(QWebEngineView):
     # ---------------------------------------------------------------- plumbing
     def _on_loaded(self, ok):
         self._ready = bool(ok)
+        # the document just loaded, so whatever is in _items is now in the DOM
+        self._dom_count = len(self._items)
         self._scroll_bottom()
 
         # Replay anything that arrived while the page was still loading. Without
@@ -173,12 +176,30 @@ class ChatView(QWebEngineView):
             '<div class="thinkbody">%s</div>'
             '</details>' % (open_attr, summary, body))
 
-    def _rerender(self):
-        """Rebuild the document, coalescing bursts into one paint.
+    def _rebuild_page(self):
+        """Full document write. Used only when the item list is replaced wholesale
+        (initial load, session switch, clear+replay).
 
-        Several signals can arrive in the same event-loop turn (a delta, the
-        reasoning end, the final answer). Rendering each one rebuilds the entire
-        page, so they are merged.
+        Daily message updates go through _append_node instead: setHtml reloads the
+        page, which destroys the DOM, the JS context and the copy-button handlers,
+        and re-parses every historical message. Adding message 100 cost the same as
+        re-rendering messages 1-100, so a long conversation got slower with every
+        turn.
+        """
+        try:
+            self._dom_count = len(self._items)
+            self.setHtml(mdr.full_page(self._body_html(), _palette()),
+                         QUrl("about:blank"))
+        except Exception:
+            pass
+
+    def _rerender(self):
+        """Render, coalescing bursts.
+
+        Kept as the entry point so callers do not change. It now does an
+        incremental append when the item list only grew since the last paint, and
+        falls back to a full rebuild when the structure changed (clear, replay,
+        session switch).
         """
         if getattr(self, "_render_pending", False):
             return
@@ -186,11 +207,42 @@ class ChatView(QWebEngineView):
 
         def go():
             self._render_pending = False
-            try:
-                self.setHtml(mdr.full_page(self._body_html(), _palette()),
-                             QUrl("about:blank"))
-            except Exception:
-                pass
+            # NOTE: no _ready guard here. __init__ calls this before the page has
+            # loaded, and that first call is what starts the load. Guarding on
+            # _ready deadlocked startup: no load, so never ready, so never load.
+            if not self._ready:
+                self._rebuild_page()
+                return
+            prev = getattr(self, "_dom_count", 0)
+            now = len(self._items)
+            if now < prev:
+                # structural change: the page must be rebuilt
+                self._rebuild_page()
+                return
+            if now == prev:
+                return
+            # pure growth: append only the new items
+            fresh = self._items[prev:]
+            self._dom_count = now
+            for role, text in fresh:
+                if role == "__raw__":
+                    js = ("(function(){var m=document.getElementById('messages');"
+                          "if(!m){return;}"
+                          "var d=document.createElement('div');"
+                          "d.innerHTML=%s;"
+                          "while(d.firstChild){m.appendChild(d.firstChild);}"
+                          "window.scrollTo(0,document.body.scrollHeight);})()"
+                          % json.dumps(text, ensure_ascii=False))
+                else:
+                    js = ("(function(){var m=document.getElementById('messages');"
+                          "if(!m){return;}"
+                          "var d=document.createElement('div');"
+                          "d.innerHTML=%s;"
+                          "while(d.firstChild){m.appendChild(d.firstChild);}"
+                          "window.scrollTo(0,document.body.scrollHeight);})()"
+                          % json.dumps(self._message_html(role, text),
+                                       ensure_ascii=False))
+                self.page().runJavaScript(js)
 
         from PySide6.QtCore import QTimer as _QTimer
         _QTimer.singleShot(0, go)
@@ -270,7 +322,19 @@ class ChatView(QWebEngineView):
         self._live = ""
         self._thinking = None
         self._think_open = False
-        self._rerender()
+        self._pending_streams = []
+        self._dom_count = 0
+        self._gen = getattr(self, "_gen", 0) + 1   # invalidate queued flushes
+        self._pending_piece = ""
+        self._flush_pending = False
+        # empty the container in place; a full rebuild would reload the page and
+        # lose the JS context for no reason
+        if self._ready:
+            self.page().runJavaScript(
+                "(function(){var m=document.getElementById('messages');"
+                "if(m){m.innerHTML='';}})()")
+        else:
+            self._rerender()
 
     # --- streaming
     def begin_stream(self):

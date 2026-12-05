@@ -374,6 +374,13 @@ class HarnessWindow(QMainWindow):
         self.session_list.setMinimumHeight(180)
         # roomier rows, closer to DSH's conversation list
         self.session_list.setSpacing(2)
+        # no horizontal scrollbar: long titles are elided instead. A bar here
+        # made every row resizable by scroll position and looked like a layout
+        # bug at the bottom of the list.
+        self.session_list.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.session_list.setTextElideMode(Qt.TextElideMode.ElideRight)
+        self.session_list.setWordWrap(False)
         # two-line rows need explicit height, otherwise Qt clips the second line
         self.session_list.setStyleSheet(
             "QListWidget::item { padding: 8px 12px; }")
@@ -1295,6 +1302,30 @@ class HarnessWindow(QMainWindow):
     SESSION_LABEL_CHARS = 22
 
     @staticmethod
+    def _elide_px(text, fm, width):
+        """Truncate to fit `width` pixels, with a real ellipsis.
+
+        The character-count version overflowed on CJK (wider glyphs) and wasted
+        room on a narrow column: the same 30 characters are ~240 px in Chinese
+        and ~200 px in English. Binary search on the font metric keeps the row
+        exactly inside the viewport without guessing.
+        """
+        t = (text or "").strip().replace("\n", " ")
+        if not t:
+            return t
+        if fm.horizontalAdvance(t) <= width:
+            return t
+        ell = "…"
+        ell_w = fm.horizontalAdvance(ell)
+        lo, hi = 0, len(t)
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            if fm.horizontalAdvance(t[:mid]) + ell_w <= width:
+                lo = mid
+            else:
+                hi = mid - 1
+        return (t[:lo] + ell) if lo > 0 else ell
+
     def _elide(text, limit):
         """Truncate with a real ellipsis.
 
@@ -1327,7 +1358,10 @@ class HarnessWindow(QMainWindow):
 
         for r in sess_mod.list_sessions(limit=100, include_archived=show_archived):
             # two-line row like DSH: title on top, metadata beneath
-            title = self._elide(r["title"], 30)
+            # Elide by available pixels rather than a fixed character count.
+            avail = max(120, self.session_list.viewport().width() - 30)
+            fm = self.session_list.fontMetrics()
+            title = self._elide_px(r["title"], fm, avail)
             if r["archived"]:
                 title = "[归档] " + title
             stamp = r["when"][5:]           # drop the year, keep MM-DD HH:MM

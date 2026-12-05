@@ -286,7 +286,7 @@ pre.live {
 ::-webkit-scrollbar-thumb:hover { background: %(mute)s; }
 ::-webkit-scrollbar-track { background: transparent; }
 </style></head>
-<body>%(body)s
+<body><div id="messages">%(body)s</div>
 <script>
 document.querySelectorAll('.copybtn').forEach(function (b) {
     b.addEventListener('click', function () {
