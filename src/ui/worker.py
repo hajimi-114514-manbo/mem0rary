@@ -1,0 +1,528 @@
+# worker.py - run harness tasks off the UI thread
+#
+# Qt requires that no widget be touched outside the GUI thread. The agent loop
+# takes seconds to minutes, so it runs in a QThread and reports back through
+# signals. Cancellation is cooperative: the thread checks a flag between steps.
+import json
+import threading
+import os
+import sys
+import traceback
+
+from PySide6.QtCore import QThread, Signal
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+for sub in ("core", "memory", "tools"):
+    p = os.path.join(ROOT, sub)
+    if p not in sys.path:
+        sys.path.insert(0, p)
+
+import session as sess_mod      # noqa: E402
+import pruner                   # noqa: E402
+import memory_store as mstore
+import narrative as nv_mod
+import write_guard as wg_mod
+import reader as reader_mod   # noqa: E402
+import tool_registry            # noqa: E402
+import model_manager            # noqa: E402
+import profiles as profl        # noqa: E402
+
+
+class TaskWorker(QThread):
+    """One agent task, streamed back to the UI as it progresses."""
+
+    status = Signal(str)          # short phase line
+    thought = Signal(str)         # model prose (assistant text)
+    delta = Signal(str)           # incremental token chunk (streaming)
+    reasoning = Signal(str)       # incremental thinking chunk
+    reasoning_done = Signal()     # thinking finished, collapse the block
+    tool_start = Signal(str, str)  # name, args-json
+    tool_done = Signal(str, str)   # name, result-preview
+    finished_ok = Signal(str)      # final answer
+    failed = Signal(str)           # error text
+    # question, options(json list), allow_free_text, request_id
+    asked = Signal(str, str, bool, int)
+
+    def __init__(self, task, session_id=None, cwd=None, max_steps=10,
+                 model_key=None, parent=None, profile="general"):
+        super().__init__(parent)
+        self.task = task
+        self.session_id = session_id
+        self.cwd = cwd or os.getcwd()
+        self.max_steps = max_steps
+        self.model_key = model_key
+        self.profile = profile
+        self._stop = False
+
+        # Blocking Q&A channel.
+        #
+        # The agent loop runs on this thread, so ask_user cannot show a dialog --
+        # Qt widgets belong to the GUI thread. The tool call hands the question
+        # here, this thread waits on an Event, and the GUI settles it from
+        # answer_question().
+        self._ask_seq = 0
+        self._ask_event = None
+        self._ask_answer = None
+        self._ask_lock = threading.Lock()
+
+    def cancel(self):
+        self._stop = True
+
+    # --- helpers
+    def _call_model(self, messages, model_index, max_tokens=700):
+        """Stream one completion, reassembling it into the non-stream shape.
+
+        Streaming matters for perceived latency: without it the window sits
+        blank for the whole generation and then paints everything at once.
+        Tool calls still need the complete object, so this accumulates the
+        deltas and returns the same structure the caller already expects.
+        """
+        import urllib.request
+
+        base = model_manager.base_url() or "http://127.0.0.1:8090/v1"
+        key = model_manager.active_model()
+        model_id = key if key else "bonsai"
+
+        payload = {
+            "model": model_id,
+            "messages": messages,
+            "max_tokens": max_tokens,
+            "temperature": 0.4,
+            "chat_template_kwargs": model_manager.thinking_payload(),
+            "stream": True,
+            "stream_options": {"include_usage": True},
+        }
+        payload["tools"] = tool_registry.schemas()
+        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        req = urllib.request.Request(
+            base + "/chat/completions", data=data,
+            headers={"Content-Type": "application/json; charset=utf-8",
+                     "Accept": "text/event-stream"})
+
+        content_parts = []
+        reasoning_parts = []
+        calls = {}          # index -> {"id","name","arguments"}
+        usage = {}
+        finish = None
+
+        with urllib.request.urlopen(req, timeout=600) as r:
+            for raw in r:
+                line = raw.strip()
+                if not line or not line.startswith(b"data:"):
+                    continue
+                body = line[5:].strip()
+                if body == b"[DONE]":
+                    break
+                try:
+                    chunk = json.loads(body.decode("utf-8"))
+                except Exception:
+                    continue
+
+                if chunk.get("usage"):
+                    usage = chunk["usage"]
+
+                choice = (chunk.get("choices") or [{}])[0]
+                if choice.get("finish_reason"):
+                    finish = choice["finish_reason"]
+                d = choice.get("delta") or {}
+
+                piece = d.get("content")
+                if piece:
+                    if reasoning_parts and not content_parts:
+                        # first answer token after a trace: close the thinking
+                        # block so it auto-collapses without waiting for the end
+                        self.reasoning_done.emit()
+                    content_parts.append(piece)
+                    self.delta.emit(piece)
+
+                rc = d.get("reasoning_content")
+                if rc:
+                    reasoning_parts.append(rc)
+                    self.reasoning.emit(rc)
+
+                # tool calls arrive split across chunks: id/name once, then
+                # argument fragments to be concatenated by index
+                for tc in (d.get("tool_calls") or []):
+                    idx = tc.get("index", 0)
+                    slot = calls.setdefault(idx, {"id": "", "name": "", "arguments": ""})
+                    if tc.get("id"):
+                        slot["id"] = tc["id"]
+                    fn = tc.get("function") or {}
+                    if fn.get("name"):
+                        slot["name"] = fn["name"]
+                    if fn.get("arguments"):
+                        slot["arguments"] += fn["arguments"]
+
+        if reasoning_parts and not content_parts:
+            self.reasoning_done.emit()
+
+        message = {"role": "assistant",
+                   "content": "".join(content_parts) or None}
+        if reasoning_parts:
+            message["reasoning_content"] = "".join(reasoning_parts)
+        if calls:
+            message["tool_calls"] = [
+                {"id": calls[i]["id"] or ("call_%d" % i),
+                 "type": "function",
+                 "function": {"name": calls[i]["name"],
+                              "arguments": calls[i]["arguments"]}}
+                for i in sorted(calls) if calls[i]["name"]
+            ]
+
+        resp = {"choices": [{"index": 0, "message": message,
+                             "finish_reason": finish}],
+                "usage": usage}
+
+        try:
+            pt = (usage or {}).get("prompt_tokens")
+            if pt:
+                mstore.note_context_usage(pt)
+        except Exception:
+            pass
+        return resp
+
+    # how many of the most recent tool results stay verbatim
+    KEEP_FULL_TOOL_RESULTS = 2
+
+    # hard ceiling: leave room for the reply, or the server answers HTTP 400
+    CONTEXT_SAFE_TOKENS = 7200
+
+    def _enforce_window(self, messages):
+        """Drop the oldest tool results before a request that would overflow.
+
+        The server rejected a real turn with
+            "request (8777 tokens) exceeds the available context size (8192)"
+        which arrives as an opaque HTTP 400. Checking here turns that into a
+        graceful degradation: old tool output is the least valuable content, and
+        its originals are already in events/.
+        """
+        for _ in range(20):
+            size = sum(mstore.estimate_tokens(str(m.get("content") or ""))
+                       for m in messages)
+            if size <= self.CONTEXT_SAFE_TOKENS:
+                return
+            idx = [i for i, m in enumerate(messages) if m.get("role") == "tool"
+                   and not str(m.get("content", "")).startswith("[已归档")]
+            if not idx:
+                return
+            i = idx[0]                     # oldest survives least
+            content = messages[i].get("content") or ""
+            messages[i] = {
+                "role": "tool",
+                "tool_call_id": messages[i].get("tool_call_id", ""),
+                "content": "[已归档工具输出，%d 字符，原文见 events]" % len(content),
+            }
+            self.status.emit("上下文超限，已归档 %d 字符的工具输出" % len(content))
+
+    @staticmethod
+    def _parse_tool_args(raw):
+        """Parse tool arguments, repairing the common failure first.
+
+        Returns (args, error). The repair targets unescaped inner quotes, which
+        is what actually appeared in the logs:
+            "last read: '\"羽泽看穿爱音\\"我不会跑的\\"的不自信'"
+        """
+        try:
+            return json.loads(raw), None
+        except Exception as e:
+            first_err = str(e)[:60]
+
+        text = raw.strip()
+        # insert a backslash before quotes that sit inside a string value
+        fixed, in_str, esc, out = False, False, False, []
+        for i, ch in enumerate(text):
+            if esc:
+                out.append(ch)
+                esc = False
+                continue
+            if ch == "\\":
+                out.append(ch)
+                esc = True
+                continue
+            if ch == '"':
+                if not in_str:
+                    in_str = True
+                    out.append(ch)
+                    continue
+                # inside a string: a quote is legitimate only if the next
+                # non-space char closes the value or ends the object
+                rest = text[i + 1:].lstrip()
+                if rest[:1] in (",", "}", "]", ":"):
+                    in_str = False
+                    out.append(ch)
+                else:
+                    out.append('\\"')
+                    fixed = True
+                continue
+            out.append(ch)
+
+        if fixed:
+            try:
+                return json.loads("".join(out)), None
+            except Exception:
+                pass
+
+        # last resort: salvage simple key:value pairs by regex
+        try:
+            import re as _re
+            pairs = dict(_re.findall(
+                r'"([A-Za-z_][A-Za-z0-9_]*)"\s*:\s*"([^"]*)"', text))
+            if pairs:
+                return pairs, first_err
+        except Exception:
+            pass
+        return {}, first_err
+
+    def chat_trace_append(self, name, raw_args, result):
+        """Best-effort trace of a failed call; never raise from here."""
+        try:
+            if self.verbose:
+                self.status.emit("工具 %s 参数异常" % name)
+        except Exception:
+            pass
+
+    def answer_question(self, request_id, text):
+        """Called from the GUI thread when the user answers (or dismisses)."""
+        with self._ask_lock:
+            if self._ask_event is None:
+                return
+            self._ask_answer = text
+            self._ask_event.set()
+
+    def _ask_blocking(self, question, options, allow_free, timeout):
+        """Emit the question, then block this thread until it is answered.
+
+        timeout guards against a GUI that never responds (window closed, widget
+        in a bad state): the agent resumes with a "user did not answer" result
+        rather than deadlocking the whole task.
+        """
+        with self._ask_lock:
+            self._ask_seq += 1
+            rid = self._ask_seq
+            self._ask_answer = None
+            self._ask_event = threading.Event()
+            ev = self._ask_event
+
+        self.asked.emit(question, json.dumps(options, ensure_ascii=False),
+                        allow_free, rid)
+
+        got = ev.wait(timeout)
+        with self._ask_lock:
+            answer = self._ask_answer
+            self._ask_event = None
+        if not got:
+            self.status.emit("提问超时（%d 秒），继续执行" % timeout)
+            return None
+        return answer
+
+    def _trim_tool_history(self, messages):
+        """Collapse older tool results into stubs.
+
+        Each read_long_text call returns a ~2500 token source block. Those stay
+        in `messages` forever unless trimmed, so after three blocks the request
+        alone exceeds the 8K window -- which is exactly the HTTP 400 seen live:
+        "request (8777 tokens) exceeds the available context size (8192)".
+
+        The content is NOT lost: every block was appended to events/ verbatim,
+        and a stale block is not needed once the model has summarised it.
+        """
+        idx = [i for i, m in enumerate(messages) if m.get("role") == "tool"]
+        if len(idx) <= self.KEEP_FULL_TOOL_RESULTS:
+            return
+        for i in idx[:-self.KEEP_FULL_TOOL_RESULTS]:
+            content = messages[i].get("content") or ""
+            if content.startswith("[已归档工具输出"):
+                continue
+            head = content.splitlines()[0][:60] if content else ""
+            messages[i] = {
+                "role": "tool",
+                "tool_call_id": messages[i].get("tool_call_id", ""),
+                "content": "[已归档工具输出，%d 字符，原文见 events] %s"
+                           % (len(content), head),
+            }
+
+    def run(self):
+        try:
+            self._run()
+        except Exception:
+            self.failed.emit(traceback.format_exc(limit=6))
+        finally:
+            # release the session lock taken in _run(); leaving it held would
+            # deadlock every later memory operation
+            if getattr(self, "_session_locked", False):
+                self._session_locked = False
+                try:
+                    mstore.set_session(None)
+                except Exception:
+                    pass
+                try:
+                    mstore._SESSION_LOCK.release()
+                except Exception:
+                    pass
+
+    def _run(self):
+        base = model_manager.base_url()
+        if not base:
+            self.failed.emit("没有已加载的模型。先在「模型」页切换一个。")
+            return
+
+        sess = sess_mod.Session(self.session_id, cwd=self.cwd)
+        sess.append("user", text=self.task)
+
+        # Scope task memory to this conversation.
+        #
+        # Everything the model recalls -- decisions, facts, the state card, the
+        # narrative layer, the review queue, the reading cursor -- belongs to one
+        # session. Without this, conclusions from an unrelated project leaked into
+        # whatever was being worked on. Only tool-level knowledge (topic-key
+        # normalisation, context pressure) stays global.
+        sid = getattr(sess, "session_id", None) or self.session_id
+        if sid:
+            # Hold the session lock for the WHOLE turn, not just the binding call.
+            #
+            # The paths are module-level, so a sibling worker running another
+            # session would otherwise rebind them mid-turn and this task would
+            # start writing into the other session's directory. Four BgWorker
+            # call sites plus SnapWorker can run concurrently with TaskWorker, so
+            # this is not hypothetical.
+            #
+            # Re-acquiring is safe (RLock); every memory entry point takes the
+            # same lock, so the guarantees compose.
+            mstore._SESSION_LOCK.acquire()
+            self._session_locked = True
+            mstore.set_session(sid)
+            nv_mod.set_session(sid)
+            wg_mod.set_session(sid)
+            try:
+                reader_mod.set_session(sid)
+            except Exception:
+                pass
+
+        st = mstore.parse_state()
+        state_line = "TASK: %s | DONE: %s | NEXT: %s" % (
+            st["task"], st["done"], st["next"])
+
+        # resolve the scene profile first: it dictates how many chunks retrieval
+        # may return and how much history to replay, so both depend on it
+        prof = profl.resolve(self.profile, mstore.current_tier())
+
+        chunks = mstore.build_chunks(self.task, max_roots=prof["chunk_roots"])
+        snippets = [c["text"] for c in chunks]
+        self._injected_ids = [i for c in chunks for i in c["ids"] if i.startswith("D-")]
+
+        system_parts = [
+            "你是本地编码代理，运行在 4K 窗口里。只依据注入的 [STATE]/[MEM] 保持连续。\n"
+            "一次只做一步。需要动手就调用工具，不要先长篇解释。\n"
+            "改文件前先 read_file。命令失败先读错误输出再重试。\n"
+            "任务完成时调用 final_answer 提交结论。输出简短，中文。",
+            "[STATE] " + state_line,
+        ]
+        if snippets:
+            system_parts.append("[MEM]\n" + "\n".join("· " + s for s in snippets))
+
+        messages = [{"role": "system", "content": "\n\n".join(system_parts)}]
+        # a novel read is a stream, so history_turns is 0 and the source block
+        # replaces the conversation history entirely
+        turns = prof["history_turns"]
+        if turns:
+            messages.extend(sess.history_messages(max_turns=turns))
+        messages.append({"role": "user", "content": self.task})
+
+        self.status.emit("已连接 %s" % base)
+
+        tools = tool_registry.build(self.cwd)
+
+
+        tools["ask"] = self._ask_blocking
+        answer = ""
+
+        for step in range(1, self.max_steps + 1):
+            if self._stop:
+                self.status.emit("已取消")
+                return
+
+            self.status.emit("第 %d 步：等待模型…" % step)
+            self._enforce_window(messages)
+            resp = self._call_model(messages, step)
+            msg = resp["choices"][0]["message"]
+            calls = msg.get("tool_calls") or []
+
+            if not calls:
+                answer = (msg.get("content") or "").strip()
+                if answer:
+                    self.thought.emit(answer)
+                sess.append("assistant", text=answer, step=step, tool_calls=0)
+                break
+
+            messages.append(msg)
+            for c in calls:
+                if self._stop:
+                    self.status.emit("已取消")
+                    return
+
+                name = c["function"]["name"]
+                raw_args = c["function"]["arguments"] or "{}"
+                args, parse_err = self._parse_tool_args(raw_args)
+                if parse_err:
+                    # A malformed argument blob used to abort the whole turn.
+                    # The usual cause is the model embedding a quote inside a
+                    # JSON string ("羽泽看穿爱音"我不会跑的"的不自信") without
+                    # escaping it. Recovering beats discarding the step.
+                    self.status.emit("工具参数 JSON 异常，已尽力修复：%s" % parse_err)
+                    result = ("错误：参数 JSON 解析失败（%s）。"
+                              "请重新调用，字段值里不要包含未转义的引号。" % parse_err)
+                    pruned_text, changed, raw_id = pruner.prune_tool_result(
+                        name, {}, result)
+                    self.chat_trace_append(name, raw_args, pruned_text)
+                    messages.append({"role": "tool",
+                                     "tool_call_id": c.get("id", ""),
+                                     "content": pruned_text})
+                    continue
+
+                self.tool_start.emit(name, json.dumps(args, ensure_ascii=False))
+
+                result, is_final, meta = tool_registry.execute(name, args, tools)
+
+                # the model switched scene by calling read_long_text; adopt it
+                # for the remaining steps of this turn without a restart
+                if tools.get("profile") and tools["profile"] != self.profile:
+                    self.profile = tools["profile"]
+                    prof = profl.resolve(self.profile, mstore.current_tier())
+                    self.status.emit("场景切换：%s · %s"
+                                     % (self.profile, profl.describe(self.profile)))
+                pruned_text, changed, raw_id = pruner.prune_tool_result(
+                    name, args, result)
+
+                # send the whole (already pruned) result: the view streams it in
+                # progressively, so a 400-char cap here would make streaming
+                # pointless -- the user would see a truncated card.
+                self.tool_done.emit(name, pruned_text)
+
+                sess.append("tool", step=step, name=name, args=args,
+                            raw_id=raw_id, pruned=changed,
+                            result_chars=len(result or ""), result=pruned_text)
+
+                messages.append({"role": "tool",
+                                 "tool_call_id": c.get("id", ""),
+                                 "content": pruned_text})
+                # tool output accumulates across rounds and is the main cause of
+                # context overflow during long reads. Keep only the newest few
+                # in full; older ones collapse to a one-line stub so the model
+                # still sees that the call happened.
+                self._trim_tool_history(messages)
+
+                if is_final:
+                    answer = meta.get("text") or result
+                    break
+
+            if answer:
+                break
+        else:
+            answer = "（达到最大步数 %d）" % self.max_steps
+
+        sess.write_meta(task=self.task[:80], model=model_manager.active_model(), cwd=self.cwd)
+        mstore.append_event("**任务**：%s\n\n**结论**：%s" % (self.task, answer), role="agent")
+        mstore.set_state(task=self.task[:120], done=answer[:120], nxt="wait for next task")
+
+        self.finished_ok.emit(answer)

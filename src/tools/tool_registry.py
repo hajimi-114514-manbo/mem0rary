@@ -1,0 +1,664 @@
+# tool_registry.py - the tool set exposed to the model
+#
+# Four tools, deliberately few. Every tool schema costs tokens on every request,
+# so on a 4K window the count is the budget: four compact schemas fit where
+# Codex's ten did not.
+#
+# Memory writes are NOT tools here. The harness performs them from what the model
+# already said, so the model never spends attention on bookkeeping.
+import json
+import os
+import re
+import subprocess
+
+import pruner
+import reader as reader_mod
+import narrative as nv
+
+SHELL_TIMEOUT = int(os.environ.get("BONSAI_SHELL_TIMEOUT", "180"))
+
+# Every child console program must be spawned without a window. pythonw has no
+# console of its own, so each powershell.exe call was allocating a fresh one --
+# the black window that flashed on every run_cmd.
+_NO_WINDOW = 0x08000000          # CREATE_NO_WINDOW
+_STARTUPINFO = None
+try:
+    _STARTUPINFO = subprocess.STARTUPINFO()
+    _STARTUPINFO.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+    _STARTUPINFO.wShowWindow = 0  # SW_HIDE
+except Exception:
+    pass
+
+
+def _spawn_kwargs():
+    """Kwargs that keep a console from appearing for a child process."""
+    kw = {"creationflags": _NO_WINDOW}
+    if _STARTUPINFO is not None:
+        kw["startupinfo"] = _STARTUPINFO
+    return kw
+# Was 4000, which truncated ordinary source files mid-function and forced the
+# model into repeated reads. 20000 covers virtually every hand-written file.
+READ_LIMIT = int(os.environ.get("BONSAI_READ_LIMIT", "20000"))
+
+# ------------------------------------------------------------------- schemas
+_SCHEMAS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "run_cmd",
+            "description": "执行 PowerShell 命令，返回 stdout/stderr",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "cmd": {"type": "string", "description": "要执行的命令"},
+                },
+                "required": ["cmd"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "read_file",
+            "description": "读取文本文件",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "文件路径"},
+                },
+                "required": ["path"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "write_file",
+            "description": "写入文件（覆盖或新建）",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string"},
+                    "content": {"type": "string"},
+                },
+                "required": ["path", "content"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "read_long_text",
+            "description": "读取长文/小说的下一块并提炼（自动分批，每次 1500 字）",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "文本文件路径"},
+                    "reset": {"type": "boolean",
+                              "description": "从头开始读，忽略上次进度"},
+                },
+                "required": ["path"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "update_narrative",
+            "description": "更新阅读状态：场景卡/人物卡/关系/伏笔。读完一块后调用",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["state", "entity", "relation",
+                                 "plant", "resolve"],
+                        "description": "state=场景卡 entity=人物卡 relation=关系变化 "
+                                       "plant=新埋伏笔 resolve=回收伏笔",
+                    },
+                    "scene": {"type": "string", "description": "state: 当前场景"},
+                    "cast": {"type": "string", "description": "state: 在场人物"},
+                    "conflict": {"type": "string", "description": "state: 当前冲突"},
+                    "last": {"type": "string", "description": "state: 刚发生的事"},
+                    "name": {"type": "string", "description": "entity/relation: 人物名"},
+                    "traits": {"type": "string", "description": "entity: 性格，逗号分隔"},
+                    "knowledge": {"type": "string", "description": "entity: 角色已知，逗号分隔"},
+                    "unknown": {"type": "string",
+                                "description": "entity: 读者知道但角色不知道，逗号分隔"},
+                    "with_who": {"type": "string", "description": "relation: 对方人物名"},
+                    "rtype": {"type": "string", "description": "relation: 关系类型"},
+                    "status": {"type": "string", "description": "relation: 关系状态"},
+                    "since": {"type": "string", "description": "relation: 从哪一章/块开始"},
+                    "desc": {"type": "string", "description": "plant: 伏笔内容"},
+                    "planted": {"type": "string", "description": "plant: 埋设位置"},
+                    "fid": {"type": "string", "description": "resolve: 伏笔编号如 F-001"},
+                    "resolved_at": {"type": "string", "description": "resolve: 回收位置"},
+                    "payoff": {"type": "string", "description": "resolve: 如何回收"},
+                },
+                "required": ["action"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "web_search",
+            "description": "联网搜索，返回标题/链接/摘要（需要最新信息时用）",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "搜索关键词"},
+                    "max_results": {"type": "integer",
+                                    "description": "返回条数，默认 5，最多 10"},
+                },
+                "required": ["query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "web_fetch",
+            "description": "抓取网页正文并转成纯文本（配合 web_search 使用）",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "url": {"type": "string", "description": "完整 URL（含 http）"},
+                    "max_chars": {"type": "integer",
+                                  "description": "最多返回字符数，默认 12000"},
+                },
+                "required": ["url"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "ask_user",
+            "description": "向用户提问并等待回答。信息不足、需求含糊、或需要用户做选择时用",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "question": {"type": "string", "description": "要问的问题"},
+                    "options": {
+                        "type": "string",
+                        "description": "可选：预设选项，逗号分隔。给了选项用户可直接点选",
+                    },
+                    "allow_free_text": {
+                        "type": "boolean",
+                        "description": "是否允许自由输入，默认 true",
+                    },
+                },
+                "required": ["question"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "final_answer",
+            "description": "任务完成，提交最终结论",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "text": {"type": "string", "description": "结论"},
+                },
+                "required": ["text"],
+            },
+        },
+    },
+]
+
+
+def schemas():
+    return _SCHEMAS
+
+
+# --------------------------------------------------------------------- tools
+def _run_cmd(args, ctx):
+    cmd = (args.get("cmd") or "").strip()
+    if not cmd:
+        return "错误：cmd 为空"
+    cwd = ctx.get("cwd") or os.getcwd()
+    if not os.path.isdir(cwd):
+        cwd = os.getcwd()
+    try:
+        cmd = _utf8_safe_cmd(cmd)
+        p = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass",
+             "-Command", cmd],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=SHELL_TIMEOUT, cwd=cwd,
+            **_spawn_kwargs(),
+        )
+        parts = []
+        out = (p.stdout or "").strip()
+        err = (p.stderr or "").strip()
+        if out:
+            parts.append(out)
+        if err:
+            parts.append("[stderr]\n" + err)
+        body = "\n".join(parts) if parts else "(无输出)"
+        if p.returncode != 0:
+            body = "[exit %d]\n%s" % (p.returncode, body)
+        return body
+    except subprocess.TimeoutExpired:
+        return "错误：命令超时（%d 秒）" % SHELL_TIMEOUT
+    except Exception as e:
+        return "错误：%r" % e
+
+
+_GETCONTENT = re.compile(
+    r'(Get-Content\s+)((?:"[^"]+"|\'[^\']+\'|\S+))', re.I)
+
+
+def _utf8_safe_cmd(cmd):
+    """Append `-Encoding UTF8` to `Get-Content <path>` calls lacking one.
+
+    Why: `Get-Content` decodes with the system ANSI code page (GBK here), so a
+    UTF-8 source file arrives as "鍒涘缓". Setting [Console]::OutputEncoding does
+    NOT help -- verified, only the cmdlet's own -Encoding parameter changes how
+    the bytes are read.
+
+    Only the simple `Get-Content <path>` form is touched. `-Path x` and other
+    parameterised calls are left alone rather than risk producing invalid
+    syntax; the model is told to add the flag itself if it hits those.
+    """
+    if not cmd or "-Encoding" in cmd:
+        return cmd
+
+    def rewrite(m):
+        head, path = m.group(1), m.group(2)
+        # a bare flag immediately after Get-Content means it is parameterised
+        if path.startswith("-"):
+            return m.group(0)
+        return "%s%s -Encoding UTF8" % (head, path)
+
+    try:
+        return _GETCONTENT.sub(rewrite, cmd)
+    except Exception:
+        return cmd
+
+
+def _read_file(args, ctx):
+    path = (args.get("path") or "").strip()
+    if not path:
+        return "错误：path 为空"
+    path = os.path.expandvars(os.path.expanduser(path))
+    if not os.path.isabs(path):
+        path = os.path.join(ctx.get("cwd") or os.getcwd(), path)
+    if not os.path.isfile(path):
+        return "错误：文件不存在 %s" % path
+    try:
+        size = os.path.getsize(path)
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            text = f.read(READ_LIMIT)
+        note = ""
+        if size > len(text.encode("utf-8", "ignore")):
+            note = ("[注意：文件 %d 字节，只读到前 %d 字符，末尾未读到。"
+                    "需要完整内容请用 run_cmd 分段读]\n" % (size, len(text)))
+        return note + text
+    except Exception as e:
+        return "错误：%r" % e
+
+
+def _write_file(args, ctx):
+    path = (args.get("path") or "").strip()
+    content = args.get("content")
+    if not path:
+        return "错误：path 为空"
+    if content is None:
+        return "错误：content 为空"
+    path = os.path.expandvars(os.path.expanduser(path))
+    if not os.path.isabs(path):
+        path = os.path.join(ctx.get("cwd") or os.getcwd(), path)
+    try:
+        d = os.path.dirname(os.path.abspath(path))
+        if d:
+            os.makedirs(d, exist_ok=True)
+        with open(path, "w", encoding="utf-8", newline="\n") as f:
+            f.write(content)
+        return "已写入 %s（%d 字符）" % (path, len(content))
+    except Exception as e:
+        return "错误：%r" % e
+
+
+def _read_long_text(args, ctx):
+    """Serve one block of a long text file.
+
+    The MODEL decides whether a task needs this -- a dropdown cannot know
+    whether a .txt is a novel or a config dump. Each call advances a persisted
+    cursor and returns only the next block, so the window never holds the whole
+    file.
+    """
+    path = (args.get("path") or "").strip()
+    if not path:
+        return "错误：path 为空"
+    path = os.path.expandvars(os.path.expanduser(path))
+    if not os.path.isabs(path):
+        path = os.path.join(ctx.get("cwd") or os.getcwd(), path)
+    if not os.path.isfile(path):
+        return "错误：文件不存在 %s" % path
+
+    # per-turn ceiling: without this a model that has lost track of its progress
+    # can pull block after block in one turn, and each one displaces the
+    # conversation history it needed to stay oriented
+    used = int(ctx.get("reads_this_turn", 0))
+    if used >= MAX_READS_PER_TURN and not args.get("reset"):
+        return ("【本轮到上限 %d 块】\n"
+                "请先把已读内容总结给用户，或直接回答。"
+                "要继续读请在下一个任务里调用。" % MAX_READS_PER_TURN)
+    ctx["reads_this_turn"] = used + 1
+
+    if args.get("reset"):
+        reader_mod.reset(path)
+
+    blocks, info = reader_mod.open_text(path)
+    if not info.get("ok"):
+        return "错误：%s" % info.get("error")
+
+    text, meta = reader_mod.prompt_block(path)
+    if meta.get("done") and not text:
+        return ("读完了。文件共 %d 块，已全部读过。\n"
+                "如需重读请再次调用并传 reset=true。" % meta.get("total", 0))
+
+    # surface the per-file profile switch so the caller knows the budget shape
+    ctx["profile"] = "novel"
+
+    pos, total = meta["pos"], meta["total"]
+    remaining = total - pos
+    body = reader_mod.prompt_block.__doc__  # noqa: F841  (keep lints quiet)
+
+    # The progress line is deliberately verbose: tool output gets trimmed from
+    # the message history after two turns (otherwise the window overflows), so
+    # the model loses "where am I". Restating it in every reply is what stops it
+    # re-reading blocks it has already covered.
+    header = ("【阅读进度 %d/%d 块 | 剩余 %d 块】\n"
+              "（游标只前进不后退：本次是第 %d 块，下次调用会给第 %d 块。"
+              "不要重复调用去「重读」已读内容。）"
+              % (pos, total, remaining, pos, pos + 1))
+
+    if meta.get("done"):
+        header = ("【阅读完成 %d/%d 块】\n"
+                  "（全文已读完，继续调用只会收到同样的提示。）" % (pos, total))
+
+    return "%s\n\n%s" % (header, text)
+
+
+# Individual narrative fields are capped: a very long single argument makes the
+# model's tool-call JSON go unstable (observed: "Failed to parse tool call
+# arguments as JSON ... syntax error at column 211"), and long fields are also
+# useless for retrieval.
+FIELD_CHAR_CAP = 300
+
+
+def _cap(text, limit=FIELD_CHAR_CAP):
+    s = str(text or "").strip()
+    return s[:limit]
+
+
+def _split_csv(text):
+    """Split a comma-separated field, tolerating CJK and full-width commas."""
+    if not text:
+        return []
+    import re as _re
+    parts = _re.split(r"[,，、;；\n]+", str(text))
+    return [p.strip() for p in parts if p.strip()]
+
+
+def _update_narrative(args, ctx):
+    """Write back narrative state after reading a block.
+
+    One tool with an `action` discriminator rather than five separate tools:
+    every write happens at the same moment (right after a block is read), so
+    splitting them would cost five schema descriptions for no benefit -- and on
+    an 8K window, tool schemas are the scarcest tokens after the source text.
+
+    The two rules the source material insists on are enforced here, not trusted
+    to the model:
+      * relations are appended with `since`, never overwritten
+      * character knowledge and reader-only knowledge stay in separate fields
+    """
+    action = (args.get("action") or "").strip()
+
+    # infer the action when the model omits it: the fields it did supply are an
+    # unambiguous signal, and failing here would waste a whole inference step on
+    # an argument the model very nearly got right
+    if not action:
+        if args.get("fid") or args.get("resolved_at"):
+            action = "resolve"
+        elif args.get("desc"):
+            action = "plant"
+        elif args.get("with_who"):
+            action = "relation"
+        elif args.get("name"):
+            action = "entity"
+        elif args.get("scene") or args.get("cast") or args.get("conflict") \
+                or args.get("last"):
+            action = "state"
+    if not action:
+        return "错误：action 为空，且无法从参数推断"
+
+    try:
+        if action == "state":
+            nv.set_state(scene=_cap(args.get("scene")),
+                         cast=_cap(args.get("cast"), 120),
+                         conflict=_cap(args.get("conflict")),
+                         last=_cap(args.get("last")))
+            cur = nv.parse_state()
+            return "场景卡已更新：SCENE=%s | CAST=%s | CONFLICT=%s" % (
+                cur.get("scene", "-"), cur.get("cast", "-"),
+                cur.get("conflict", "-"))
+
+        if action == "entity":
+            name = (args.get("name") or "").strip()
+            if not name:
+                return "错误：name 为空"
+            nv.upsert_entity(
+                name,
+                traits=[_cap(x, 24) for x in _split_csv(args.get("traits"))][:8],
+                knowledge=[_cap(x, 60) for x in _split_csv(args.get("knowledge"))][:8],
+                unknown_to_character=[_cap(x, 60)
+                                      for x in _split_csv(args.get("unknown"))][:8])
+            e = nv.load_entities().get(name) or {}
+            return ("人物卡 %s 已更新：性格=%s 已知=%s 未知=%s"
+                    % (name, "/".join(e.get("traits") or []) or "-",
+                       "/".join(e.get("knowledge") or []) or "-",
+                       "/".join(e.get("unknown_to_character") or []) or "-"))
+
+        if action == "relation":
+            src_name = (args.get("name") or "").strip()
+            dst = (args.get("with_who") or "").strip()
+            if not src_name or not dst:
+                return "错误：relation 需要 name 和 with_who"
+            nv.add_relation(
+                src_name, dst,
+                _cap(args.get("rtype") or "关系", 20),
+                _cap(args.get("status") or "active", 40),
+                _cap(args.get("since") or "当前", 24))
+            live = nv.current_relations(src_name)
+            txt = "; ".join("%s(%s)=%s" % (r["with"], r["type"], r["status"])
+                            for r in live if r.get("with") == dst)
+            return "关系已追加（历史保留）：%s → %s 当前状态 %s" % (
+                src_name, dst, txt or "-")
+
+        if action == "plant":
+            desc = _cap(args.get("desc"), 120)
+            if not desc:
+                return "错误：desc 为空"
+            fid = nv.plant_foreshadow(desc, _cap(args.get("planted") or "当前", 24))
+            return "已埋伏笔 %s：%s（共 %d 条未解决）" % (
+                fid, desc, len(nv.unresolved()))
+
+        if action == "resolve":
+            fid = (args.get("fid") or "").strip()
+            if not fid:
+                return "错误：fid 为空"
+            r = nv.resolve_foreshadow(fid,
+                                      _cap(args.get("resolved_at") or "当前", 24),
+                                      _cap(args.get("payoff")))
+            if not r:
+                return "错误：未找到伏笔 %s" % fid
+            return "伏笔 %s 已回收：%s（剩余 %d 条未解决）" % (
+                fid, r.get("payoff") or "-", len(nv.unresolved()))
+
+        return "错误：未知 action %s" % action
+    except Exception as e:
+        return "错误：%r" % e
+
+
+def _web_search(args, ctx):
+    """Search the web. Failures are reported, never raised."""
+    import web as web_mod
+
+    query = (args.get("query") or "").strip()
+    if not query:
+        return "错误：query 为空"
+    limit = args.get("max_results") or 5
+    try:
+        limit = max(1, min(10, int(limit)))
+    except Exception:
+        limit = 5
+
+    results, meta = web_mod.search(query, max_results=limit)
+    if not meta.get("ok"):
+        return ("搜索失败：%s\n"
+                "（本机可访问 bing.com 和 github.com；duckduckgo / wikipedia / "
+                "huggingface 会连接超时，换关键词或改用 web_fetch 直接给 URL）"
+                % meta.get("error", "未知错误"))
+
+    lines = ["[%s 结果 %d 条，%d ms]" % (meta.get("engine", "?"),
+                                         meta.get("count", 0),
+                                         meta.get("elapsed_ms", 0))]
+    for i, r in enumerate(results, 1):
+        lines.append("\n%d. %s" % (i, r["title"]))
+        lines.append("   %s" % r["url"])
+        if r.get("snippet"):
+            lines.append("   %s" % r["snippet"])
+    lines.append("\n（要读正文请对某个 URL 调 web_fetch）")
+    return "\n".join(lines)
+
+
+def _web_fetch(args, ctx):
+    """Fetch a URL as readable text."""
+    import web as web_mod
+
+    url = (args.get("url") or "").strip()
+    if not url:
+        return "错误：url 为空"
+    try:
+        max_chars = int(args.get("max_chars") or 12000)
+    except Exception:
+        max_chars = 12000
+
+    text, meta = web_mod.fetch(url, max_chars=max_chars)
+    if not meta.get("ok"):
+        return ("抓取失败：%s\n"
+                "（status=%s，用时 %d ms。403 表示站点反爬；超时表示该站不可达）"
+                % (meta.get("error", "未知"),
+                   meta.get("status", "-"), meta.get("elapsed_ms", 0)))
+
+    head = "[%s | %d 字符 | %d ms%s]" % (
+        meta.get("title") or meta.get("url", "")[:60],
+        meta.get("raw_chars", len(text)),
+        meta.get("elapsed_ms", 0),
+        "，已截断" if meta.get("truncated") else "")
+    return head + "\n\n" + text
+
+
+def _ask_user(args, ctx):
+    """Ask the user a question and block until they answer.
+
+    The agent runs on a worker thread, so this cannot show a dialog directly --
+    Qt widgets must live on the GUI thread. Instead it hands the question to the
+    callback the host put in ctx["ask"] and waits on an Event. The host is
+    responsible for surfacing the question and settling the event.
+
+    A missing callback is treated as "no way to ask": returning a plain refusal
+    is far better than hanging the agent forever.
+    """
+    question = (args.get("question") or "").strip()
+    if not question:
+        return "错误：question 为空"
+
+    asker = ctx.get("ask")
+    if not callable(asker):
+        return ("无法提问：当前没有交互通道。"
+                "请基于已有信息继续，或直接说明需要哪些信息。")
+
+    raw_opts = (args.get("options") or "").strip()
+    options = []
+    if raw_opts:
+        import re as _re
+        options = [o.strip() for o in _re.split(r"[,，、/|]+", raw_opts) if o.strip()]
+        options = options[:8]        # more than this is a wall, not a choice
+    allow_free = args.get("allow_free_text")
+    if allow_free is None:
+        allow_free = True
+
+    try:
+        answer = asker(question, options, bool(allow_free),
+                       int(ctx.get("ask_timeout", 600)))
+    except Exception as e:
+        return "提问失败：%r" % e
+
+    if answer is None or not str(answer).strip():
+        return "用户没有回答（已跳过）。请基于已有信息继续，或自行做出合理假设。"
+    return "用户回答：%s" % str(answer).strip()
+
+
+def _final_answer(args, ctx):
+    return (args.get("text") or "").strip()
+
+
+_HANDLERS = {
+    "run_cmd": _run_cmd,
+    "read_file": _read_file,
+    "write_file": _write_file,
+    "read_long_text": _read_long_text,
+    "web_search": _web_search,
+    "ask_user": _ask_user,
+    "web_fetch": _web_fetch,
+    "update_narrative": _update_narrative,
+    "final_answer": _final_answer,
+}
+
+
+def build(cwd):
+    """Return the execution context handed to every handler.
+
+    Also carries per-turn bookkeeping (read budget, profile) so a runaway loop
+    of read_long_text calls has a ceiling instead of burning the whole window.
+    """
+    return {"cwd": cwd or os.getcwd(),
+            "reads_this_turn": 0,
+            "profile": "general"}
+
+
+# A single turn should not read more than this many blocks. Beyond it the model
+# is almost certainly looping (re-reading or over-reading) rather than answering,
+# and every block costs ~2500 tokens of window plus an inference step.
+MAX_READS_PER_TURN = int(os.environ.get("BONSAI_MAX_READS_PER_TURN", "5"))
+
+
+def execute(name, args, ctx):
+    """Run one tool.
+
+    Returns (result_text, is_final, meta). is_final is True only for
+    final_answer, which ends the step loop.
+    """
+    if name == "final_answer":
+        text = _final_answer(args, ctx)
+        return text, True, {"text": text}
+
+    fn = _HANDLERS.get(name)
+    if not fn:
+        return "错误：未知工具 %s" % name, False, {}
+    try:
+        return fn(args, ctx), False, {}
+    except Exception as e:
+        return "错误：%r" % e, False, {}
+
+
+if __name__ == "__main__":
+    print(json.dumps(_SCHEMAS, ensure_ascii=False, indent=2))

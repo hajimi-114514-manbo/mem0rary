@@ -1,0 +1,999 @@
+# memory_store.py - L0-L3 external memory for a 4K window
+#
+# Ported from the prototype at D:\scripts\ai\memory4k.py, with the data root
+# moved into this project and the granularity rules kept intact.
+#
+# Layers
+#   L0  data/memory/state.md        TASK / DONE / NEXT, three lines, key-value
+#   L1  data/memory/decisions.json  one topic_key = one coverable dimension
+#       data/memory/facts.json      stable facts
+#   L2  data/memory/events/*.md     append-only evidence, never injected wholesale
+#   L3  data/memory/index.md        one line per entry, keyword match only
+#
+# Rules that matter at 4K:
+#   - supersede is a side effect of writing, not something the model must recall
+#   - retrieval returns top-2 only, each snippet capped
+#   - snippets sharing nothing with state+query are not injected at all
+#     ("misses cost nothing" is the only sustainable illusion of unlimited memory)
+import json
+import os
+import threading
+import re
+from datetime import datetime
+
+try:
+    import strength as _strength
+except Exception:
+    _strength = None
+
+BASE = r"D:\Tools\bonsai-agent"
+MEM = os.path.join(BASE, "data", "memory")
+
+STATE_MD = os.path.join(MEM, "state.md")
+DECISIONS = os.path.join(MEM, "decisions.json")
+FACTS = os.path.join(MEM, "facts.json")
+INDEX_MD = os.path.join(MEM, "index.md")
+EVENTS_DIR = os.path.join(MEM, "events")
+
+# ---------------------------------------------------------------- per-session
+#
+# Task memory is scoped to one conversation. Two sessions working on different
+# projects must not see each other's conclusions: a decision like "projectA
+# budget is 60万" is meaningless, and actively misleading, inside a session about
+# a novel or a different codebase.
+#
+# What stays GLOBAL (see key_aliases and pressure below): anything that is
+# knowledge about the TOOL rather than about the task --
+#   * key_aliases.json : how topic keys normalise, reused across all sessions
+#   * pressure.json    : how crowded the context window is, a property of the
+#                        machine and the model, not of the conversation
+#
+# Scoping is done by rebinding module-level paths rather than threading a
+# session id through 60+ call sites: the module has exactly one active session
+# at a time because the worker runs one task per process turn.
+_ACTIVE_SESSION = None
+
+
+def session_dir(session_id=None):
+    sid = session_id or _ACTIVE_SESSION
+    if not sid:
+        return MEM                    # fall back to the legacy global location
+    return os.path.join(MEM, "sessions", sid)
+
+
+_SESSION_LOCK = threading.RLock()
+
+
+class session_scope:
+    """Bind the module paths to one session for the duration of a block.
+
+    The paths are module-level, so two threads in different sessions would
+    clobber each other: thread A calls set_session("A"), thread B calls
+    set_session("B"), then A's write_decision() lands in B's directory.
+
+    This is a real risk here because the app runs several workers at once
+    (TaskWorker, four BgWorker call sites, SnapWorker). Serialising the whole
+    memory access on a re-entrant lock costs nothing -- every operation is a
+    small local file read/write -- and removes the race entirely.
+
+    A proper fix is an instantiated MemoryStore carrying its own paths; that is a
+    larger refactor of ~60 call sites. The lock gives the same guarantee for this
+    codebase's access pattern (short, synchronous file operations) without
+    touching the call sites.
+    """
+
+    def __init__(self, session_id):
+        self._sid = session_id
+
+    def __enter__(self):
+        _SESSION_LOCK.acquire()
+        set_session(self._sid)
+        return self
+
+    def __exit__(self, *exc):
+        try:
+            set_session(None)          # drop back to the neutral global paths
+        finally:
+            _SESSION_LOCK.release()
+        return False
+
+
+def set_session(session_id):
+    """Point every task-memory path at one session's own directory.
+
+    Returns the directory in use. Passing None restores the legacy global paths,
+    which is what tools running outside a conversation (dream from the CLI,
+    diagnostics) still expect.
+    """
+    global STATE_MD, DECISIONS, FACTS, INDEX_MD, EVENTS_DIR, _ACTIVE_SESSION
+    _ACTIVE_SESSION = session_id or None
+    d = session_dir()
+    os.makedirs(d, exist_ok=True)
+    STATE_MD = os.path.join(d, "state.md")
+    DECISIONS = os.path.join(d, "decisions.json")
+    FACTS = os.path.join(d, "facts.json")
+    INDEX_MD = os.path.join(d, "index.md")
+    EVENTS_DIR = os.path.join(d, "events")
+    return d
+
+
+def active_session():
+    return _ACTIVE_SESSION
+
+TOP_K = 2
+SNIPPET_CHAR_CAP = 300
+
+DEFAULT_STATE = "TASK: idle\nDONE: none\nNEXT: wait for input\n"
+
+
+def _atomic_write_json(path, data):
+    """Write JSON via tmp + rename so an interrupted save cannot corrupt it.
+
+    A direct open(path, "w") truncates the original before writing. If the
+    process dies (Ctrl-C, OOM, crash) between those two moments the file is left
+    empty or half-written, and decisions.json is the only copy of every decision
+    ever recorded.
+
+    os.replace is atomic on Windows for files on the same volume, so the old
+    content survives until the new content is complete.
+    """
+    d = os.path.dirname(path)
+    if d:
+        os.makedirs(d, exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+
+def _atomic_write_text(path, text):
+    """Same guarantee for the markdown files (state.md, index.md)."""
+    d = os.path.dirname(path)
+    if d:
+        os.makedirs(d, exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+        f.write(text)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+
+def ensure():
+    os.makedirs(MEM, exist_ok=True)
+    os.makedirs(EVENTS_DIR, exist_ok=True)
+
+
+# ============================================================ L0  state card
+def read_state():
+    ensure()
+    if not os.path.exists(STATE_MD):
+        write_state(DEFAULT_STATE)
+        return DEFAULT_STATE
+    with open(STATE_MD, "r", encoding="utf-8") as f:
+        return f.read()
+
+
+def write_state(text):
+    ensure()
+    _atomic_write_text(STATE_MD, text)
+
+
+def parse_state(text=None):
+    text = text if text is not None else read_state()
+    out = {"task": "", "done": "", "next": ""}
+    for ln in text.splitlines():
+        m = re.match(r"^\s*(TASK|DONE|NEXT)\s*[:：]\s*(.*)$", ln, re.I)
+        if m:
+            out[m.group(1).lower()] = m.group(2).strip()
+    return out
+
+
+def _one_line(text, limit=120):
+    """Collapse to a single line.
+
+    A label like DONE must never contain a newline: parse_state reads one line
+    per label, so an embedded newline silently truncates the value and spills
+    the remainder into the card as orphan text.
+    """
+    if text is None:
+        return ""
+    s = str(text).replace("\r\n", " ").replace("\r", " ").replace("\n", " ")
+    s = re.sub(r"\s+", " ", s).strip()
+    if len(s) > limit:
+        s = s[:limit - 3] + "..."
+    return s
+
+
+def set_state(task=None, done=None, nxt=None):
+    cur = parse_state()
+    if task is not None:
+        cur["task"] = task
+    if done is not None:
+        cur["done"] = done
+    if nxt is not None:
+        cur["next"] = nxt
+    for k in list(cur.keys()):
+        cur[k] = _one_line(cur[k])
+    write_state("TASK: %s\nDONE: %s\nNEXT: %s\n"
+                % (cur["task"], cur["done"], cur["next"]))
+    return cur
+
+
+# ======================================================= L1  decisions/facts
+def load_decisions():
+    ensure()
+    if not os.path.exists(DECISIONS):
+        return {}
+    try:
+        with open(DECISIONS, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def save_decisions(data):
+    ensure()
+    _atomic_write_json(DECISIONS, data)
+    rebuild_index()
+
+
+def next_id(data, prefix="D"):
+    nums = [int(k[2:]) for k in data if re.match(r"^%s-\d+$" % prefix, k)]
+    return "%s-%04d" % (prefix, (max(nums) + 1) if nums else 1)
+
+
+def normalize_topic_key(key):
+    if not key:
+        return ""
+    k = key.strip().lower()
+    k = re.sub(r"[\s\-_/]+", ".", k)
+    k = re.sub(r"\.+", ".", k).strip(".")
+    return k
+
+
+def _same_value(a, b):
+    def norm(s):
+        s = str(s or "").strip()
+        s = re.sub(r"\s+", "", s)
+        s = s.rstrip("。．.；;，,")
+        return s.lower()
+    return norm(a) == norm(b)
+
+
+def write_decision(topic, value, supersedes=None, topic_key=None, event=None):
+    """Granularity rule: one topic_key = one coverable dimension.
+
+    Supersede resolution is deterministic:
+      1. explicit supersedes id
+      2. same normalized topic_key among active entries
+      3. same exact topic string among active entries
+    """
+    ensure()
+    data = load_decisions()
+    did = next_id(data, "D")
+    ts = datetime.now().strftime("%m-%d %H:%M")
+    tkey = normalize_topic_key(topic_key) if topic_key else ""
+
+    target = supersedes if (supersedes and supersedes in data
+                            and data[supersedes].get("status") == "active") else None
+
+    if not target and tkey:
+        same = [(k, v) for k, v in data.items()
+                if v.get("status") == "active"
+                and normalize_topic_key(v.get("topic_key", "")) == tkey]
+        if same:
+            same.sort(key=lambda kv: kv[1].get("ts", ""))
+            target = same[-1][0]
+
+    if not target:
+        same = [(k, v) for k, v in data.items()
+                if v.get("status") == "active"
+                and not v.get("topic_key")
+                and v.get("topic") == topic]
+        if same:
+            same.sort(key=lambda kv: kv[1].get("ts", ""))
+            target = same[-1][0]
+
+    # idempotent: unchanged value creates no new row
+    if target and _same_value(data[target].get("value", ""), value):
+        return target, None
+
+    entry = {"topic": topic, "value": value, "status": "active", "ts": ts}
+    if tkey:
+        entry["topic_key"] = tkey
+    if event:
+        # event anchor: human memory indexes by event, and time is an attribute
+        # derived from it. Keeping this on the decision lets retrieval match
+        # "退款联调" instead of "Dec 4" -- the latter returns nothing useful.
+        entry["event"] = str(event)[:60]
+    if target:
+        entry["supersedes"] = target
+        data[target]["status"] = "superseded"
+        data[target]["by"] = did
+    data[did] = entry
+    save_decisions(data)
+    return did, target
+
+
+def revert_decision(did, reason=""):
+    """Withdraw a decision and restore whatever it superseded.
+
+    The status machine had `reverted` but no defined transition into it, which
+    left a hole: if D-0007 superseded D-0005 and D-0007 turned out to be wrong,
+    marking D-0007 reverted left that dimension EMPTY, because the entry it
+    displaced stayed superseded.
+
+    Rule: reverting steps back exactly one link along the supersedes chain and
+    re-activates the displaced entry, unless something else has since taken it
+    over.
+    """
+    ensure()
+    data = load_decisions()
+    entry = data.get(did)
+    if not entry:
+        return None, "未找到 %s" % did
+    if entry.get("status") != "active":
+        return None, "%s 当前状态是 %s，只能回滚 active 的决策" % (
+            did, entry.get("status"))
+
+    ts = datetime.now().strftime("%m-%d %H:%M")
+    entry["status"] = "reverted"
+    entry["reverted_ts"] = ts
+    if reason:
+        entry["note"] = str(reason)[:120]
+
+    restored = None
+    prev_id = entry.get("supersedes")
+    if prev_id and prev_id in data:
+        prev = data[prev_id]
+        # only revive it if nothing newer has claimed the same dimension
+        later = [k for k, v in data.items()
+                 if k != prev_id and v.get("status") == "active"
+                 and normalize_topic_key(v.get("topic_key", ""))
+                 == normalize_topic_key(prev.get("topic_key", ""))]
+        if not later:
+            prev["status"] = "active"
+            prev.pop("by", None)
+            prev["restored_ts"] = ts
+            restored = prev_id
+
+    save_decisions(data)
+    return restored, None
+
+
+def load_facts():
+    ensure()
+    if not os.path.exists(FACTS):
+        return {}
+    try:
+        with open(FACTS, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def save_facts(data):
+    ensure()
+    _atomic_write_json(FACTS, data)
+    rebuild_index()
+
+
+FACT_HISTORY_MAX = 10
+
+
+def write_fact(key, value, source=None):
+    """Write one fact, keeping the old value in a history list.
+
+    Decisions have a status machine (active / superseded / duplicate / reverted)
+    so a correction leaves an audit trail. Facts previously had none: a wrong
+    path or a stale version number could only be silently overwritten, which
+    made fact corruption invisible even though the events log still held the
+    original evidence.
+
+    The history is deliberately shallow -- a list of previous values, not a
+    status machine -- because facts do not compete the way decisions do. They
+    are corrected, not superseded.
+    """
+    ensure()
+    data = load_facts()
+    ts = datetime.now().strftime("%m-%d %H:%M")
+    prev = data.get(key)
+
+    entry = {"value": value, "ts": ts}
+    if prev:
+        # only record a history step when the value actually changed
+        if _same_value(prev.get("value", ""), value):
+            return key
+        hist = list(prev.get("history") or [])
+        hist.append({"value": prev.get("value", ""),
+                     "ts": prev.get("ts", ""),
+                     "replaced": ts})
+        entry["history"] = hist[-FACT_HISTORY_MAX:]
+        if prev.get("verified"):
+            entry["verified"] = prev.get("verified")
+        if source:
+            entry["source"] = str(source)[:60]
+
+    data[key] = entry
+    save_facts(data)
+    return key
+
+
+def fact_history(key):
+    """Previous values for one fact, oldest first."""
+    f = load_facts().get(key) or {}
+    return list(f.get("history") or [])
+
+
+def revert_fact(key, steps=1):
+    """Step a fact back through its own history.
+
+    Mirrors what reverted does for decisions: the correction is undoable without
+    losing the fact that a wrong value was once published. Returns the restored
+    value, or None when there is nothing to revert.
+    """
+    data = load_facts()
+    entry = data.get(key)
+    if not entry:
+        return None
+    hist = list(entry.get("history") or [])
+    if len(hist) < steps:
+        return None
+
+    for _ in range(steps):
+        last = hist.pop()
+        entry["value"] = last.get("value", "")
+        entry["ts"] = datetime.now().strftime("%m-%d %H:%M")
+    if hist:
+        entry["history"] = hist
+    else:
+        entry.pop("history", None)
+    data[key] = entry
+    save_facts(data)
+    return entry["value"]
+
+
+# ========================================================== L2  event log
+def append_event(text, role="turn", day=None):
+    ensure()
+    day = day or datetime.now().strftime("%Y-%m-%d")
+    path = os.path.join(EVENTS_DIR, day + ".md")
+    stamp = datetime.now().strftime("%H:%M")
+    with open(path, "a", encoding="utf-8", newline="\n") as f:
+        f.write("\n## %s %s\n%s\n" % (stamp, role, text.strip()))
+    return path
+
+
+def read_evidence(pointer_key, max_chars=400):
+    """One short evidence line for a retrieved decision, not the transcript."""
+    ensure()
+    if not os.path.isdir(EVENTS_DIR):
+        return ""
+    files = sorted(os.listdir(EVENTS_DIR), reverse=True)[:2]
+    for fn in files:
+        if not fn.endswith(".md"):
+            continue
+        p = os.path.join(EVENTS_DIR, fn)
+        try:
+            with open(p, "r", encoding="utf-8", errors="replace") as f:
+                txt = f.read()
+        except Exception:
+            continue
+        idx = txt.find(pointer_key)
+        if idx >= 0:
+            seg = txt[max(0, idx - 60): idx + max_chars]
+            return seg.replace("\n", " ").strip()
+    return ""
+
+
+# ============================================================== L3  index
+def _tags(text, limit=4):
+    words = re.findall(r"[\u4e00-\u9fff]{2,4}|[A-Za-z][A-Za-z0-9_\-]{1,}", text)
+    out = []
+    for w in words:
+        if w.lower() not in [s.lower() for s in out]:
+            out.append(w)
+        if len(out) >= limit:
+            break
+    return out
+
+
+def rebuild_index():
+    ensure()
+    dec = load_decisions()
+    fac = load_facts()
+
+    lines = ["# index", ""]
+    for did in sorted(dec.keys()):
+        d = dec[did]
+        if d.get("status") != "active":
+            continue
+        head = "[%s] %s: %s" % (did, d.get("topic", ""),
+                                str(d.get("value", ""))[:60])
+        head = head.replace("\n", " ")
+        tkey = d.get("topic_key", "") or "-"
+        ev = d.get("event", "") or "-"
+        tags = ",".join(_tags(d.get("topic", "") + " " + str(d.get("value", ""))
+                              + " " + str(d.get("event", ""))))
+        lines.append("%s | key:%s | ev:%s | tags:%s" % (head, tkey, ev, tags))
+
+    for k, v in sorted(fac.items()):
+        head = "[F:%s] %s" % (k, str(v.get("value", ""))[:60])
+        head = head.replace("\n", " ")
+        tags = ",".join(_tags(k + " " + str(v.get("value", ""))))
+        lines.append("%s | key:- | tags:%s" % (head, tags))
+
+    with open(INDEX_MD, "w", encoding="utf-8", newline="\n") as f:
+        f.write("\n".join(lines) + "\n")
+    return INDEX_MD
+
+
+def search(query, top_k=TOP_K):
+    ensure()
+    if not os.path.exists(INDEX_MD):
+        rebuild_index()
+    with open(INDEX_MD, "r", encoding="utf-8") as f:
+        lines = [ln.strip() for ln in f if ln.strip() and not ln.startswith("#")]
+
+    q = set(w.lower() for w in _tags(query, limit=8))
+    if not q:
+        q = set(w.lower() for w in re.findall(r"\w+", query))
+
+    scored = []
+    for i, ln in enumerate(lines):
+        low = ln.lower()
+        if not any(w and w in low for w in q):
+            continue
+
+        # event anchor counts double: it is the primary index humans use, while
+        # time is only a derived attribute (and a weak cue on its own)
+        ev = ""
+        mev = re.search(r"\|\s*ev:([^|]*)\|", ln)
+        if mev:
+            ev = mev.group(1).lower()
+        ev_hits = sum(1 for w in q if w and w in ev) if ev and ev != "-" else 0
+
+        score = sum(1 for w in q if w and w in low) + 2 * ev_hits
+
+        # L1: retrieval-path strength. Weight, not truth -- a repeatedly
+        # recalled wrong entry scores just as high (illusory truth effect).
+        # Correctness is underwritten by the event log, never by this weight.
+        did_w = 1.0
+        mdid = re.match(r"^\[(D-\d+)\]", ln)
+        if mdid and _strength is not None:
+            did_w = _strength.score(mdid.group(1))
+
+        scored.append((score * did_w, ev_hits, i, ln))
+
+    # score first, then event relevance, then recency as the final tiebreak
+    scored.sort(key=lambda t: (-t[0], -t[1], -t[2]))
+    return [{"line": ln, "score": s, "ev": e}
+            for s, e, i, ln in scored[:top_k]]
+
+
+def evidence_count(did):
+    """How many raw event entries mention this decision.
+
+    Surfaced next to a decision so a high retrieval weight never reads as high
+    trustworthiness on its own. Weight says "recalled often"; this says "checked
+    against the log".
+    """
+    ensure()
+    if not os.path.isdir(EVENTS_DIR):
+        return 0
+    n = 0
+    for fn in os.listdir(EVENTS_DIR):
+        if not fn.endswith(".md"):
+            continue
+        try:
+            with open(os.path.join(EVENTS_DIR, fn), "r", encoding="utf-8",
+                      errors="replace") as f:
+                if did in f.read():
+                    n += 1
+        except Exception:
+            pass
+    return n
+
+
+def resolve(line, with_evidence=True):
+    m = re.match(r"^\[(D-\d+)\]\s*(.*?)\s*\|\s*(?:key:[^|]*\|\s*)?(?:ev:[^|]*\|\s*)?tags:", line)
+    if m:
+        did = m.group(1)
+        out = "%s: %s" % (did, m.group(2))
+        if with_evidence:
+            # a count, not the transcript: the article's point is that the brain
+            # stores a gist, not the raw text. The evidence stays on disk.
+            n = evidence_count(did)
+            if n:
+                out += "  (证据 %d 处)" % n
+        return out[:SNIPPET_CHAR_CAP]
+
+    m = re.match(r"^\[F:([^\]]+)\]\s*(.*?)\s*\|\s*(?:key:[^|]*\|\s*)?(?:ev:[^|]*\|\s*)?tags:", line)
+    if m:
+        return ("%s: %s" % (m.group(1), m.group(2)))[:SNIPPET_CHAR_CAP]
+
+    return line[:SNIPPET_CHAR_CAP]
+
+
+# ---------------------------------------------------------------- chunked recall
+#
+# Rationale (from the "human context" article):
+#   the brain holds 3-5 CHUNKS, not 3-5 facts, and it does not retain raw text --
+#   it fuses input into an abstract summary. Two consequences for this store:
+#
+#   1. Retrieval must return a small number of *grouped* units. Two unrelated
+#      single lines are worse than one chunk that consolidates a whole topic.
+#   2. Raw evidence should not be pasted into the window. The old resolve()
+#      appended `(证据: ...120 chars)` of transcript, which is exactly the
+#      "store the novel verbatim" failure the article describes.
+#
+# CHUNK_ROOT_MAX caps how many distinct roots reach the model, mirroring the
+# 3-5 chunk limit.
+
+# Sized for a 6K working budget inside an 8K window (design at 6K, allow up to
+# 8K, degrade on paging). The human 3-5 chunk limit is the ceiling; 3 is the
+# default so there is headroom to grow before the window is at risk.
+CHUNK_ROOT_MAX = 5          # absolute ceiling for retrieval
+CHUNK_ROOT_DEFAULT = 3      # what a normal turn uses
+CHUNK_VALUE_CAP = 80        # per-dimension text (raised from 60 at 6K)
+CHUNK_TOTAL_CAP = 320       # one chunk never exceeds this
+
+# Degrade order is fixed: retrieval first, then Recent turns, never the output
+# reserve and never the system/state card. Cutting output produces silence,
+# which is worse than knowing less.
+RETRIEVAL_TOKENS_DESIGN = 1800
+RETRIEVAL_TOKENS_SAFE = 900
+
+
+def _root_of(topic_key, topic):
+    """The entity a decision belongs to: `projecta` from `projecta.budget`."""
+    key = normalize_topic_key(topic_key or "")
+    if key and "." in key:
+        return key.split(".", 1)[0]
+    # no key: fall back to the topic text up to the first separator
+    t = (topic or "").strip()
+    for sep in ("的", "：", ":", " "):
+        if sep in t:
+            t = t.split(sep, 1)[0]
+            break
+    return t[:20] or "misc"
+
+
+def _dimension_of(topic_key, topic):
+    """The dimension inside a root: `budget` from `projecta.budget`."""
+    key = normalize_topic_key(topic_key or "")
+    if key and "." in key:
+        return key.split(".", 1)[1]
+    return (topic or "").strip()[:16] or "value"
+
+
+def build_chunks(query, max_roots=CHUNK_ROOT_MAX, extra_lines=None):
+    """Group matched decisions by entity and return a few consolidated chunks.
+
+    Returns a list of dicts:
+        {"root": str, "text": str, "dims": int, "ids": [str]}
+
+    `text` is one line per dimension, joined by "; " -- a chunk the model can
+    scan in a single glance instead of several disconnected fragments.
+    """
+    ensure()
+    rows = _matched_rows(query, extra_lines=extra_lines)
+
+    groups = {}
+    for r in rows:
+        root = _root_of(r.get("topic_key"), r.get("topic"))
+        groups.setdefault(root, []).append(r)
+
+    # rank roots by total match score, then by recency of their newest member
+    def rank(item):
+        root, items = item
+        score = sum(i["score"] for i in items)
+        newest = max(i.get("order", 0) for i in items)
+        return (-score, -newest)
+
+    chunks = []
+    for root, items in sorted(groups.items(), key=rank)[:max_roots]:
+        items.sort(key=lambda i: -(i.get("order") or 0))
+        parts = []
+        ids = []
+        for it in items:
+            dim = _dimension_of(it.get("topic_key"), it.get("topic"))
+            val = str(it.get("value", "")).strip()[:CHUNK_VALUE_CAP]
+            parts.append("%s=%s" % (dim, val))
+            ids.append(it.get("id"))
+        text = "[%s] %s" % (root, "; ".join(parts))
+        if len(text) > CHUNK_TOTAL_CAP:
+            text = text[: CHUNK_TOTAL_CAP - 1] + "…"
+        chunks.append({"root": root, "text": text,
+                       "dims": len(parts), "ids": ids})
+    return chunks
+
+
+def _matched_rows(query, extra_lines=None):
+    """Join index matches back to their decision records.
+
+    Matching happens on index lines (keyword), but the chunk needs structured
+    fields, so each hit is resolved to its decision entry here. Facts are folded
+    in as single-dimension pseudo-decisions.
+    """
+    dec = load_decisions()
+    fac = load_facts()
+    rows = []
+    order = 0
+
+    hits = search(query, top_k=max(6, TOP_K * 4))
+    for h in hits:
+        line = h["line"]
+        order += 1
+        m = re.match(r"^\[(D-\d+)\]", line)
+        if m:
+            d = dec.get(m.group(1))
+            if not d or d.get("status") != "active":
+                continue
+            rows.append({
+                "id": m.group(1),
+                "topic": d.get("topic", ""),
+                "topic_key": d.get("topic_key", ""),
+                "value": d.get("value", ""),
+                "event": d.get("event", ""),
+                "score": h["score"] + 2 * h.get("ev", 0),
+                "order": order,
+            })
+            continue
+        mf = re.match(r"^\[F:([^\]]+)\]\s*(.*?)\s*\|", line)
+        if mf:
+            k = mf.group(1)
+            v = fac.get(k, {}).get("value", "")
+            rows.append({
+                "id": "F:" + k,
+                "topic": k,
+                "topic_key": "",
+                "value": v,
+                "score": h["score"],
+                "order": order,
+            })
+    return rows
+
+
+def recall(query, max_roots=CHUNK_ROOT_MAX):
+    """Public entry point: 3-5 consolidated chunks for this query.
+
+    Falls back to an empty list rather than injecting weak matches; a miss costs
+    nothing, which is the only sustainable "unlimited memory" illusion.
+    """
+    return [c["text"] for c in build_chunks(query, max_roots=max_roots)]
+
+
+# Runtime budget guard. Character caps only approximate tokens (CJK ~1.5-2
+# chars/token, ASCII ~4), so an over-budget block would otherwise be truncated by
+# the server from the TAIL -- eating the output reserve instead of dropping a
+# low-priority memory. Dropping whole chunks is the controlled equivalent.
+# Legacy fallback only. profiles.py decides the real budget per (profile, tier);
+# this constant is used solely when profiles cannot be imported.
+MEM_TOKEN_BUDGET = int(os.environ.get("BONSAI_MEM_TOKEN_BUDGET",
+                                      str(RETRIEVAL_TOKENS_DESIGN)))
+
+# Pressure tracking: when the assembled context keeps landing close to the
+# window, retrieval drops to the safe tier on the next turn. Paging is sticky,
+# not per-request, because whatever else holds memory rarely leaves between
+# turns.
+_CONTEXT = int(os.environ.get("BONSAI_CONTEXT", "8192"))
+_PRESSURE_LOG = os.path.join(MEM, "pressure.json")
+
+
+def _load_pressure():
+    if not os.path.exists(_PRESSURE_LOG):
+        return {"safe": False, "events": 0}
+    try:
+        with open(_PRESSURE_LOG, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {"safe": False, "events": 0}
+
+
+def _save_pressure(d):
+    ensure()
+    try:
+        _atomic_write_json(_PRESSURE_LOG, d)
+    except Exception:
+        pass
+
+
+def current_tier():
+    """'design' or 'safe' -- what retrieval gets this turn."""
+    return "safe" if _load_pressure().get("safe") else "design"
+
+
+def note_context_usage(prompt_tokens):
+    """Feed back how large the last prompt was.
+
+    Crossing 85% of the window switches to the safe tier and records the event,
+    so a later drop in answer quality can be traced to paging rather than
+    guessed at.
+    """
+    budget = int(_CONTEXT * 0.85)
+    d = _load_pressure()
+    was_safe = bool(d.get("safe"))
+    now_safe = prompt_tokens >= budget
+
+    if now_safe and not was_safe:
+        d["events"] = d.get("events", 0) + 1
+        d["last_tokens"] = prompt_tokens
+        append_event("**上下文压力**：prompt %d tokens ≥ %d（窗口 %d），"
+                     "检索降到安全档" % (prompt_tokens, budget, _CONTEXT),
+                     role="pressure")
+    elif not now_safe and was_safe and prompt_tokens < budget * 0.7:
+        # only leave the safe tier after a clear margin, not on a single good turn
+        append_event("**上下文压力解除**：prompt %d tokens 回落到 %d 以下"
+                     % (prompt_tokens, int(budget * 0.7)), role="pressure")
+
+    d["safe"] = now_safe
+    _save_pressure(d)
+    return current_tier()
+
+
+def tier_budget(profile="general"):
+    """Retrieval token allowance for the current tier and profile.
+
+    Delegates to profiles.py, which is the SINGLE source of truth for the budget
+    table. This function used to read a module-level MEM_TOKEN_BUDGET while the
+    worker separately called profiles.resolve() -- two independent numbers that
+    happened to agree at 1800. Changing one would have silently disagreed with
+    the other.
+    """
+    try:
+        import profiles as _p
+        return _p.resolve(profile, current_tier())["retrieval"]
+    except Exception:
+        return RETRIEVAL_TOKENS_SAFE if current_tier() == "safe" else MEM_TOKEN_BUDGET
+
+
+def tier_roots(profile="general"):
+    """Chunk count for the current tier and profile (profiles.py is authoritative)."""
+    try:
+        import profiles as _p
+        return _p.resolve(profile, current_tier())["chunk_roots"]
+    except Exception:
+        return 2 if current_tier() == "safe" else CHUNK_ROOT_DEFAULT
+
+
+# Recent turns move only AFTER retrieval is exhausted. A lost turn is annoying
+# but still answerable; a lost output reserve produces silence.
+RECENT_TURNS_DESIGN = 4
+RECENT_TURNS_SAFE = 2
+
+
+def tier_recent_turns():
+    return RECENT_TURNS_SAFE if current_tier() == "safe" else RECENT_TURNS_DESIGN
+
+
+def estimate_tokens(text):
+    """Cheap token estimate without a tokenizer round-trip.
+
+    CJK characters cost about 1 token each, ASCII about 1/4. Mixing the two
+    rates is accurate enough for a budget guard whose alternative is no guard.
+    """
+    if not text:
+        return 0
+    cjk = sum(1 for ch in text if "\u4e00" <= ch <= "\u9fff")
+    rest = len(text) - cjk
+    return cjk + rest // 4
+
+
+def recall_block(query, max_roots=None, token_budget=None):
+    """Ready-to-inject [MEM] block, or empty string when nothing is relevant.
+
+    Both the chunk count and the token allowance follow the current budget tier
+    unless overridden. Chunks are dropped from the tail of the priority list, so
+    the highest-ranked memory always survives -- retrieval is the first thing to
+    give way under pressure, never the output reserve.
+    """
+    if max_roots is None:
+        max_roots = tier_roots()
+    if token_budget is None:
+        token_budget = tier_budget()
+
+    chunks = recall(query, max_roots=max_roots)
+    if not chunks:
+        return ""
+
+    kept = list(chunks)
+    while kept:
+        block = "[MEM]\n" + "\n".join("· " + c for c in kept)
+        if estimate_tokens(block) <= token_budget:
+            return block
+        kept.pop()          # drop the weakest chunk, keep the rest
+
+    return ""
+
+
+# ---------------------------------------------------------------- reinforcement
+#
+# The source material is explicit: strengthening requires a SUCCESSFUL RETRIEVAL,
+# not mere exposure. Lying in the index and matching a keyword is exposure; only
+# an entry that actually informed the answer should gain weight. The harness has
+# no reliable way to tell those apart automatically, so reinforcement is an
+# explicit call made after a turn that used the memory -- never from search().
+
+def reinforce(ids, cues=None):
+    """Record a successful recall for the given decision ids.
+
+    Call this after a turn where the injected [MEM] actually mattered, passing
+    the ids that were injected. Do not call it from search().
+    """
+    if _strength is None:
+        return []
+    out = []
+    for did in ids or []:
+        if not did:
+            continue
+        try:
+            out.append(_strength.record_recall(did, cues=cues))
+        except Exception:
+            pass
+    return out
+
+
+def verification_bonus(did):
+    """L2: the conclusion was re-confirmed by fresh evidence."""
+    if _strength is None:
+        return None
+    try:
+        return _strength.record_verification(did)
+    except Exception:
+        return None
+
+
+def strength_cues(did):
+    """Extra surface forms learned from repeated use (multi-cue redundancy)."""
+    if _strength is None:
+        return []
+    try:
+        return _strength.cues_for(did)
+    except Exception:
+        return []
+
+
+def promotion_candidates(min_hit=3, min_verified=2):
+    """L3 hand-off used by dreaming: entries strong enough to be folded."""
+    if _strength is None:
+        return []
+    try:
+        return _strength.promote_candidates(min_hit=min_hit,
+                                            min_verified=min_verified)
+    except Exception:
+        return []
+
+
+def active_decisions():
+    d = load_decisions()
+    return [(k, v) for k, v in sorted(d.items()) if v.get("status") == "active"]
+
+
+if __name__ == "__main__":
+    import sys
+    ensure()
+    cmd = sys.argv[1] if len(sys.argv) > 1 else "show"
+    if cmd == "init":
+        rebuild_index()
+        print("ok:", MEM)
+    elif cmd == "state":
+        print(read_state())
+    elif cmd == "index":
+        print(open(INDEX_MD, encoding="utf-8").read()
+              if os.path.exists(INDEX_MD) else "(empty)")
+    elif cmd == "decisions":
+        for k, v in active_decisions():
+            print("  %s | %-22s | %s = %s"
+                  % (k, v.get("topic_key", "-"), v["topic"], v["value"]))
+    elif cmd == "search":
+        q = " ".join(sys.argv[2:])
+        for h in search(q):
+            print("score=%d  %s" % (h["score"], resolve(h["line"])))
+    else:
+        print(read_state())
+        print(open(INDEX_MD, encoding="utf-8").read()
+              if os.path.exists(INDEX_MD) else "(empty)")

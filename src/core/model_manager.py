@@ -1,0 +1,500 @@
+# model_manager.py - start/stop the single local model
+#
+# Scope note: this harness runs exactly one model, Bonsai 27B. Vision and
+# coding models were removed on 2026-12-04 because loading them alongside or
+# instead of Bonsai proved unreliable on an 8 GB card -- each switch was an
+# evict-then-load cycle fighting for the same VRAM, and the window would sit
+# through multi-second stalls. A single hard-coded model removes the whole class
+# of problem.
+#
+# Why PrismML's llama.cpp is required:
+#   Bonsai's PTQ1_0 is a PrismML-private ternary quantization. Ollama cannot load
+#   it (unsupported tensor "output.weight" size overflows, raised by its bundled
+#   libllama.dll which has no prism.hadamard kernels). Only the PrismML fork
+#   (b12232+) understands the format.
+import json
+import os
+import socket
+import subprocess
+import threading
+import time
+import urllib.request
+
+BASE = r"D:\Tools\bonsai-agent"
+
+# Every child process must be spawned without a console. A plain subprocess.run
+# on Windows allocates one, and since the VRAM probe runs every few seconds the
+# user sees a black window flash on a timer. pythonw has no console of its own,
+# so these children were the only source of the flicker.
+_NO_WINDOW = 0x08000000          # CREATE_NO_WINDOW
+_STARTUPINFO = None
+try:
+    _STARTUPINFO = subprocess.STARTUPINFO()
+    _STARTUPINFO.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+    _STARTUPINFO.wShowWindow = 0  # SW_HIDE
+except Exception:
+    pass
+
+
+def _spawn_kwargs():
+    """Kwargs that keep a console from appearing for a child process."""
+    kw = {"creationflags": _NO_WINDOW}
+    if _STARTUPINFO is not None:
+        kw["startupinfo"] = _STARTUPINFO
+    return kw
+BIN = r"D:\scripts\ai\llama-prism\llama-server.exe"
+LOGS = os.path.join(BASE, "logs")
+STATE_PATH = os.path.join(BASE, "data", "active_model.json")
+
+PORT = int(os.environ.get("BONSAI_PORT", "8090"))
+
+# Thinking is off at the request level (chat_template_kwargs.enable_thinking),
+# but the server's template default still governs how much budget the model
+# reserves for reasoning when a client does turn it on. Pinning the server to
+# the lowest level keeps that reservation small for every caller, including the
+# ones that forget to pass the flag.
+#
+# Thinking is not a continuous dial on this model; measured behaviour gives
+# three meaningful states, not five levels:
+#
+#   off      no reasoning segment at all. Fastest, but tool-call quality drops
+#            and a tight max_tokens can truncate mid-answer.
+#   medium   documented speed/accuracy balance. Clearly cheaper than xhigh at
+#            comparable accuracy when output is capped.
+#   xhigh    the template default. Most accurate, but on a 4K window the trace
+#            itself competes with the answer for the output budget.
+#
+# The template raises on anything else:
+#   "Unexpected reasoning effort X. Supported types are xhigh (default), medium, and low."
+# `low` is listed but does NOT behave as a cheaper tier -- it falls back close to
+# xhigh, so treating it as "minimum" is wrong. llama.cpp's --help also mentions
+# minimal/high/max, none of which reach this template; passing one is HTTP 500.
+#
+# Therefore this module exposes three states, not a slider.
+# The server-side --reasoning-budget is GLOBAL: 0 means "end thinking
+# immediately" for every request, which silently overrides a client that asks for
+# thinking. It must stay -1 (unrestricted) so the per-request
+# chat_template_kwargs.enable_thinking flag is actually the thing in control.
+REASONING_MODES = {
+    "off":    {"effort": "medium", "enable_thinking": False},
+    "medium": {"effort": "medium", "enable_thinking": True},
+    "xhigh":  {"effort": "xhigh",  "enable_thinking": True},
+}
+REASONING_MODE = os.environ.get("BONSAI_REASONING_MODE", "off")
+if REASONING_MODE not in REASONING_MODES:
+    REASONING_MODE = "off"
+
+_RM = REASONING_MODES[REASONING_MODE]
+REASONING_EFFORT = _RM["effort"]
+# never send a budget; see the note above REASONING_MODES
+REASONING_BUDGET = -1
+
+# Context is no longer user-tunable. 8192 is the practical ceiling on this card
+# (measured: 12288 overflowed), so the server is launched at 8192 but the
+# application budgets as if it had ~6K -- the extra headroom absorbs paging from
+# other programs instead of eating the output reserve when the window fills.
+CONTEXT_DEFAULT = 8192
+
+MODELS = {
+    "bonsai": {
+        "label": "Bonsai 27B",
+        "port": PORT,
+        "model": r"D:\scripts\ai\models\Ternary-Bonsai-2.5-27B-PTQ1_0.gguf",
+        "ctx": 8192,
+        "vram_gb": 5.58,
+        "suitable": "编码代理 / 工具调用",
+        "extra": [],
+    },
+}
+
+DEFAULT_KEY = "bonsai"
+
+
+# ------------------------------------------------------------------ helpers
+def _get(url, timeout=1.5):
+    try:
+        with urllib.request.urlopen(url, timeout=timeout) as r:
+            return json.loads(r.read().decode("utf-8"))
+    except Exception:
+        return None
+
+
+def port_listening(port, timeout=0.25):
+    """Cheap TCP probe. Milliseconds, unlike spawning PowerShell (~2 s)."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.settimeout(timeout)
+        return s.connect_ex(("127.0.0.1", port)) == 0
+
+
+def port_up(port, timeout=0.4):
+    j = _get("http://127.0.0.1:%d/health" % port, timeout)
+    return bool(j and j.get("status") == "ok")
+
+
+def active_model():
+    """Key of the resident model, or None."""
+    for key, spec in MODELS.items():
+        if port_up(spec["port"]):
+            return key
+    return None
+
+
+def save_active(key):
+    os.makedirs(os.path.dirname(STATE_PATH), exist_ok=True)
+    with open(STATE_PATH, "w", encoding="utf-8") as f:
+        json.dump({"active": key, "ts": time.time()}, f)
+
+
+def read_active():
+    if not os.path.exists(STATE_PATH):
+        return None
+    try:
+        with open(STATE_PATH, "r", encoding="utf-8") as f:
+            return json.load(f).get("active")
+    except Exception:
+        return None
+
+
+_vram_cache = {"value": None, "ts": 0.0}
+_VRAM_TTL = 3.0
+
+
+def _vram_used_mib(timeout=3):
+    """Read VRAM use, cached briefly.
+
+    Spawning nvidia-smi takes 200-800 ms and can hang for seconds while a model
+    is loading. The GUI asks for this on every repaint, so it is memoised.
+    """
+    now = time.time()
+    if now - _vram_cache["ts"] < _VRAM_TTL and _vram_cache["value"] is not None:
+        return _vram_cache["value"]
+    try:
+        out = subprocess.run(
+            ["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits"],
+            capture_output=True, text=True, timeout=timeout,
+            **_spawn_kwargs())
+        v = (out.stdout or "").strip().splitlines()
+        val = int(v[0].strip()) if v else None
+        _vram_cache["value"] = val
+        _vram_cache["ts"] = now
+        return val
+    except Exception:
+        return _vram_cache["value"]
+
+
+# ---------------------------------------------------------------- snapshot
+_snapshot_lock = threading.Lock()
+_snapshot = {"active": None, "models": [], "vram_used_mib": None}
+
+
+def status_snapshot():
+    """Cached, non-blocking view for UI repaints.
+
+    Never probes ports or spawns nvidia-smi; reports whatever the last
+    background refresh observed. Safe to call on every frame.
+    """
+    with _snapshot_lock:
+        return dict(_snapshot)
+
+
+def publish_snapshot():
+    """Refresh the cached snapshot. Call from a worker thread, not the UI one."""
+    try:
+        st = status()
+    except Exception:
+        return status_snapshot()
+    with _snapshot_lock:
+        _snapshot.clear()
+        _snapshot.update(st)
+    return st
+
+
+# ------------------------------------------------------------------ unload
+def find_listener_pid(port):
+    """Who owns `port`. Only worth the PowerShell round-trip when something is
+    actually listening -- that check is done by the caller."""
+    try:
+        out = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-Command",
+             "(Get-NetTCPConnection -LocalPort %d -State Listen -ErrorAction "
+             "SilentlyContinue).OwningProcess" % port],
+            capture_output=True, text=True, timeout=20,
+            **_spawn_kwargs())
+        for x in (out.stdout or "").splitlines():
+            x = x.strip()
+            if x.isdigit():
+                return int(x)
+    except Exception:
+        pass
+    return None
+
+
+def kill_port(port):
+    """Kill whatever listens on `port`. Returns True when the port is free."""
+    if not port_listening(port):
+        return True
+
+    pid = find_listener_pid(port)
+    if pid:
+        # only kill it if it really is a llama-server; anything else on this
+        # port is not ours to touch
+        try:
+            q = subprocess.run(
+                ["powershell.exe", "-NoProfile", "-Command",
+                 "(Get-CimInstance Win32_Process -Filter \"ProcessId=%d\").Name" % pid],
+                capture_output=True, text=True, timeout=15,
+                **_spawn_kwargs())
+            name = (q.stdout or "").strip()
+            if name and name.lower() != "llama-server.exe":
+                return False          # not ours
+        except Exception:
+            pass
+        try:
+            subprocess.run(["taskkill", "/F", "/PID", str(pid)],
+                           capture_output=True, timeout=15,
+                           **_spawn_kwargs())
+        except Exception:
+            pass
+
+    for _ in range(20):
+        if not port_listening(port):
+            return True
+        time.sleep(0.25)
+    return not port_listening(port)
+
+
+def unload_all(keep_port=None):
+    """Stop every model server except the one on keep_port."""
+    stopped = []
+    for key, spec in MODELS.items():
+        if spec["port"] == keep_port:
+            continue
+        if port_listening(spec["port"]):
+            if kill_port(spec["port"]):
+                stopped.append(key)
+    return stopped
+
+
+def wait_for_release(baseline_used, timeout=6, settle=1.5):
+    """Wait for an unload to actually release memory.
+
+    Comparing free VRAM against the model's weight size can never be satisfied
+    on a card where the desktop already holds ~1 GB; this measures whether usage
+    has dropped or stopped dropping instead.
+    """
+    deadline = time.time() + timeout
+    last = None
+    stable = 0.0
+    while time.time() < deadline:
+        used = _vram_used_mib()
+        if used is None:
+            return True
+        if baseline_used is not None and used < baseline_used - 256:
+            return True
+        if used == last:
+            stable += 0.4
+            if stable >= settle:
+                return True
+        else:
+            stable = 0.0
+            last = used
+        time.sleep(0.4)
+    return True
+
+
+# -------------------------------------------------------------------- load
+def load(key=DEFAULT_KEY, ctx=None, timeout=240, wait=True):
+    """Start llama-server. Returns (ok, lines)."""
+    spec = MODELS.get(key)
+    if not spec:
+        return False, ["未知模型: %s" % key]
+
+    port = spec["port"]
+    if port_up(port):
+        return True, ["%s 已在 %d 端口运行" % (spec["label"], port)]
+
+    if not os.path.isfile(spec["model"]):
+        return False, ["模型文件缺失: %s" % spec["model"]]
+
+    os.makedirs(LOGS, exist_ok=True)
+    log = os.path.join(LOGS, "server-%s.log" % key)
+
+    args = [
+        "-m", spec["model"],
+        "-ngl", "99",
+        "-fa", "on",
+        "-c", str(ctx or spec["ctx"]),
+        "--host", "127.0.0.1",
+        "--port", str(port),
+        "--no-warmup",
+        "--alias", key,
+        "--jinja",
+        # lowest thinking level + zero thinking budget: the model answers
+        # directly instead of spending the output window on a reasoning trace
+        "--reasoning-effort", REASONING_EFFORT,
+        "--reasoning-budget", str(REASONING_BUDGET),
+    ]
+    args += spec["extra"]
+
+    try:
+        with open(log, "w", encoding="utf-8") as lf, \
+                open(log + ".err", "w", encoding="utf-8") as ef:
+            subprocess.Popen([BIN] + args, stdout=lf, stderr=ef,
+                             cwd=os.path.dirname(BIN),
+                             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except Exception as e:
+        return False, ["启动失败: %r" % e]
+
+    lines = ["启动 %s（端口 %d，上下文 %d）" % (spec["label"], port, ctx or spec["ctx"])]
+    if not wait:
+        return True, lines
+
+    deadline = time.time() + timeout
+    interval = 0.2
+    while time.time() < deadline:
+        time.sleep(interval)
+        if port_up(port, timeout=0.5):
+            lines.append("  ✅ 就绪")
+            save_active(key)
+            return True, lines
+        if interval < 1.0:
+            interval = min(1.0, interval * 1.5)
+
+    lines.append("  ❌ 超时未就绪，检查 %s" % log)
+    return False, lines
+
+
+# ------------------------------------------------------------------ switch
+def switch(key=DEFAULT_KEY, ctx=None, verbose=True):
+    """Evict the resident model, wait for VRAM, then load `key`."""
+    if key not in MODELS:
+        return False, ["未知模型: %s" % key]
+
+    spec = MODELS[key]
+    if active_model() == key:
+        save_active(key)
+        return True, ["%s 已经是当前模型" % spec["label"]]
+
+    lines = []
+    baseline_used = _vram_used_mib()
+
+    stopped = unload_all(keep_port=spec["port"])
+    if stopped:
+        lines.append("卸载 %s ..." % ", ".join(MODELS[s]["label"] for s in stopped))
+
+    wait_for_release(baseline_used)
+
+    ok, sub = load(key, ctx=ctx)
+    lines.extend(sub)
+    return ok, lines
+
+
+def status():
+    active = active_model()
+    rows = []
+    for key, spec in MODELS.items():
+        rows.append({
+            "key": key,
+            "label": spec["label"],
+            "port": spec["port"],
+            "vram": spec["vram_gb"],
+            "ctx": spec["ctx"],
+            "suitable": spec["suitable"],
+            "loaded": (key == active),
+            "running": port_up(spec["port"]),
+        })
+    return {"active": active, "models": rows, "vram_used_mib": _vram_used_mib()}
+
+
+def thinking_payload():
+    """chat_template_kwargs for the current mode.
+
+    The server-level --reasoning-effort only sets the template default; the
+    per-request flag is what actually suppresses the trace. Callers should merge
+    this into their payload so UI changes take effect without a restart.
+    """
+    mode = load_settings().get("reasoning_mode", REASONING_MODE)
+    spec = REASONING_MODES.get(mode, REASONING_MODES["off"])
+    kw = {"enable_thinking": spec["enable_thinking"]}
+    # reasoning_effort is also accepted per-request inside chat_template_kwargs,
+    # which is what distinguishes medium from xhigh without a server restart
+    # (the CLI flag only sets the template default).
+    if spec["enable_thinking"]:
+        kw["reasoning_effort"] = spec["effort"]
+    return kw
+
+
+SETTINGS_PATH = os.path.join(BASE, "data", "settings.json")
+# Context is fixed at launch and no longer user-facing, so it is not a setting.
+# `profile` picks the scene budget shape (general | novel); it lives here so the
+# choice survives restarts like the thinking level does.
+DEFAULT_SETTINGS = {"reasoning_mode": REASONING_MODE,
+                    "profile": "general"}
+
+
+def load_settings():
+    if not os.path.exists(SETTINGS_PATH):
+        return dict(DEFAULT_SETTINGS)
+    try:
+        with open(SETTINGS_PATH, "r", encoding="utf-8") as f:
+            d = json.load(f)
+        out = dict(DEFAULT_SETTINGS)
+        out.update({k: v for k, v in d.items() if k in DEFAULT_SETTINGS})
+        return out
+    except Exception:
+        return dict(DEFAULT_SETTINGS)
+
+
+def save_settings(**fields):
+    d = load_settings()
+    d.update({k: v for k, v in fields.items() if k in DEFAULT_SETTINGS})
+    os.makedirs(os.path.dirname(SETTINGS_PATH), exist_ok=True)
+    with open(SETTINGS_PATH, "w", encoding="utf-8", newline="\n") as f:
+        json.dump(d, f, ensure_ascii=False, indent=2)
+    return d
+
+
+def base_url(key=None):
+    """OpenAI-compatible base URL (only one model exists, so key is ignored)."""
+    key = key or active_model() or DEFAULT_KEY
+    spec = MODELS.get(key)
+    if not spec:
+        return None
+    return "http://127.0.0.1:%d/v1" % spec["port"]
+
+
+if __name__ == "__main__":
+    import sys
+
+    cmd = sys.argv[1] if len(sys.argv) > 1 else "status"
+
+    if cmd == "status":
+        s = status()
+        print("active : %s" % (s["active"] or "(none)"))
+        if s["vram_used_mib"] is not None:
+            print("vram   : %d MiB used / 8188 MiB" % s["vram_used_mib"])
+        print("")
+        for m in s["models"]:
+            mark = "*" if m["loaded"] else " "
+            print("%s %-20s :%d  %5.2f GB  ctx=%-5d  %s"
+                  % (mark, m["label"], m["port"], m["vram"], m["ctx"], m["suitable"]))
+
+    elif cmd == "switch":
+        key = sys.argv[2] if len(sys.argv) > 2 else DEFAULT_KEY
+        ok, lines = switch(key)
+        for ln in lines:
+            print(ln)
+        sys.exit(0 if ok else 1)
+
+    elif cmd == "load":
+        ok, lines = load(sys.argv[2] if len(sys.argv) > 2 else DEFAULT_KEY)
+        for ln in lines:
+            print(ln)
+        sys.exit(0 if ok else 1)
+
+    elif cmd == "unload":
+        stopped = unload_all()
+        print("已卸载: %s" % (", ".join(stopped) if stopped else "(无)"))
+
+    elif cmd == "url":
+        print(base_url())

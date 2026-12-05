@@ -1,0 +1,1007 @@
+# 记忆架构
+
+> 最后更新：2026-12-05
+> 适用：Bonsai Harness（`D:\Tools\bonsai-agent`）
+> 目标读者：要修改或扩展记忆逻辑的人
+
+---
+
+## 一、一句话概括
+
+四层磁盘存储 + 一次检索召回 + 三层强度加权，**服务一个 8192 token 的窗口（按 6K 规划）**。
+
+窗口小不是缺陷而是约束：正因为装不下历史，才必须把记忆外置到硬盘，每次只取回 3 个组块。
+
+---
+
+## 二、设计前提
+
+### 硬件约束
+
+| 项 | 值 |
+|---|---|
+| 显存 | 8188 MiB（RTX 4060 Laptop） |
+| 模型 | Bonsai 27B，权重占 5.58 GB |
+| 启动上下文 | **8192 token**（应用层按 6K 规划） |
+| 桌面常驻占用 | ~1 GB |
+
+8192 是这张卡能稳定跑的上限（12288 实测溢出），但**应用层按 6K 规划**——
+多出的 2K 是缓冲，不是可用来塞内容的空间。详见下一节。
+
+### 预算策略：启动 8K，按 6K 设计，分页时降级
+
+模型启动在 **8192** 上下文，但应用层**按 6K 规划预算**。
+
+为什么不按 8K 满打满算：8K 已接近这张卡的极限，可用上下文不是稳定值——其他程序一占显存就会分页。分页时框架从**尾部**截断，而尾部正是输出预留区，用户看到的是「模型没说话」，比「模型知道得少」更糟。
+
+多出来的 2K 不是用来塞更多内容，而是**用作缓冲**。
+
+### 两档预算
+
+| 用途 | 设计档 | 安全档 | 可砍？ |
+|---|---|---|---|
+| 系统提示词 + 工具 schema | 400 | 400 | ❌ 硬 |
+| 状态卡 | 500 | 500 | ❌ 硬 |
+| 最近对话 | 4 轮 | 2 轮 | ✅ 第二顺位 |
+| **检索组块** | **5 个 / 1800 token** | **2 个 / 900 token** | ✅ 第一顺位 |
+| 输出预留 | 2000 | 1200 | ❌ **永不** |
+
+**降级顺序是固定的**：
+
+```
+1. 检索组块   （知道少一点，还能答）
+2. 最近对话   （少一轮，还能答）
+3. 输出预留   ← 永不砍，砍了就是沉默
+4. 系统+状态卡 ← 永不砍，砍了行为会坏
+```
+
+### 运行时压力检测
+
+不是一个静态配置，而是每轮实测：
+
+```python
+# worker.py 每次调用后回传
+note_context_usage(resp["usage"]["prompt_tokens"])
+```
+
+判定：
+
+| 条件 | 动作 |
+|---|---|
+| prompt ≥ 85% × 窗口 | 切安全档，写 events |
+| prompt < 70% × 85% × 窗口 | 才恢复设计档 |
+
+恢复要求更严格（70%），因为分页是**粘性**的——占显存的程序不会在轮次之间自己走开。
+
+实测：
+
+```
+prompt=7500 (91%) → safe   组块3→2  轮数4→2  预算1800→900
+prompt=3000 (37%) → design 组块2→3  轮数2→4
+```
+
+事件日志会记下来，方便事后判断「某次回答质量下降是不是因为分页」：
+
+```
+**上下文压力**：prompt 7500 tokens ≥ 6963（窗口 8192），检索降到安全档
+**上下文压力解除**：prompt 3000 tokens 回落到 4874 以下
+```
+
+### 实测预算占用
+
+| 项 | 占用 |
+|---|---|
+| 系统提示词 | ~180 token |
+| 工具定义（4 个 schema） | ~250 token（876 字符） |
+| 状态卡 | ~67 token |
+| 检索组块（3 个） | ~41 token |
+| **输入小计** | **~540 token** |
+| 输出预留 | 2000 |
+
+实际远低于设计值，说明上限有充足冗余。
+
+### thinking 与预算的关系
+
+Bonsai 的 thinking 和正文**共用输出额度**。8K 下如果按 4K 时代的 1300 留输出，medium 档的思考很可能把正文挤掉，所以设计档把输出预留抬到 2000。
+
+| 场景 | 等级 |
+|---|---|
+| 普通对话 | medium 或关闭 |
+| 工具调用 | medium |
+| dream 整理 | **关闭**（要结构化 JSON，思考会吃掉全部预算） |
+| 任何情况 | **不要用 xhigh**——8K 下它可能吃 1500-2000 token |
+
+**检索注入是唯一有弹性的部分**。系统提示词和状态卡是硬的，砍了会坏；检索可以只给 3 个组块。
+
+### 认知科学依据
+
+三篇材料决定了几项关键选择：
+
+| 来源 | 结论 | 落到代码哪 |
+|---|---|---|
+| 《人类的上下文有多少》 | 人脑同时只处理 **3-5 个组块**，不做原文存储，靠在线摘要 | `CHUNK_ROOT_MAX = 5` / `CHUNK_ROOT_DEFAULT = 3`；证据只报计数不贴原文 |
+| 《记忆强化三层》 | 强化分检索路径 / 表征 / 系统巩固三层，权重只是最表层且**中性** | `strength.py` 三层分开建模 |
+| 《人类记忆是否索引》 | 索引只解释可检索性，不解释存储与变形 | events 作 WAL 保证据源 |
+| 《日期索引 vs 事件索引》 | 人脑**用事件找时间**，用日期查表会扑空 | `event` 锚点 + 双倍加权 |
+
+---
+
+## 三、四层存储
+
+```
+data/memory/
+├── key_aliases.json              —   topic_key 别名表        【全局】
+├── pressure.json                 —   上下文压力状态          【全局】
+└── sessions/
+    └── <session_id>/             ← 每个会话一套，互不可见
+        ├── state.md              L0  当前状态（TASK / DONE / NEXT）
+        ├── decisions.json        L1  结构化决策（可覆盖）
+        ├── facts.json            L1  稳定事实
+        ├── index.md              L3  检索索引（每行一条）
+        ├── entities.json         —   人物卡（小说模式）
+        ├── foreshadows.json      —   伏笔表（小说模式）
+        ├── narrative.md          —   叙事状态卡（小说模式）
+        ├── pending_reviews.json  —   待审队列
+        ├── read_cursor.json      —   长文阅读进度
+        └── events/
+            └── 2026-12-05.md     L2  只追加的证据源
+```
+
+### 会话隔离（2026-12-05）
+
+任务记忆按会话隔离：两个会话在做不同项目时，不应看到对方的结论。
+「projectA 预算 60 万」这类信息在另一个会话里不仅无用，还会误导。
+
+**实现方式**是重绑模块级路径，而不是给 60 多个调用点传 session id：
+
+```python
+mstore.set_session(sid)   # STATE_MD / DECISIONS / FACTS / INDEX_MD / EVENTS_DIR 全部重定向
+nv.set_session(sid)       # ENTITIES / FORESHADOWS / narrative.md
+wg.set_session(sid)       # REVIEWS
+reader.set_session(sid)   # CURSOR_PATH
+```
+
+worker 在每次任务开始时调用一次（`_run()` 里，拿到 session_id 之后）。
+
+**两个文件刻意保持全局**：
+
+| 文件 | 为什么全局 |
+|---|---|
+| `key_aliases.json` | 记录 topic_key 如何归一化（`a.budget` → `projecta.budget`），是**工具知识**，所有会话通用 |
+| `pressure.json` | 上下文压力是**机器属性**，与哪个会话无关 |
+
+`migrate_session_scope.py` 提供迁移工具，但**不猜测**旧数据属于哪个会话——猜错比留着更糟。
+
+隔离的代价：**跨会话不连续**。会话 A 说过的结论，会话 B 看不到。用户偏好这类信息应放系统提示或配置文件，不是记忆层。
+
+### L0 — 状态卡（`state.md`）
+
+三行，键值对，**每行强制单行**：
+
+```
+TASK: 统计 src 下的 py 文件
+DONE: 共 17 个 .py 文件（含子目录）
+NEXT: wait for next task
+```
+
+**为什么强制单行**：`parse_state()` 每个标签只读一行。早期版本允许 `DONE` 写入多行内容，结果第二行开始变成游离文本污染卡片，`DONE` 实际只保留第一行。
+
+`set_state()` 内部走 `_one_line()`，把换行压成空格并截断 120 字符。
+
+**为什么是键值对而不是叙述**：模型对结构化短状态的理解效率高于一段描述性文字，而且叙述会无界增长。
+
+### L1 — 决策与事实
+
+**决策**（`decisions.json`）：
+
+```json
+{
+  "D-0007": {
+    "topic": "项目A预算",
+    "value": "60万",
+    "status": "active",
+    "ts": "12-04 11:20",
+    "topic_key": "projecta.budget",
+    "event": "项目A启动会",
+    "supersedes": "D-0005"
+  }
+}
+```
+
+**粒度铁律：一条决策 = 一个 `topic_key` = 一个可独立覆盖的维度。**
+
+踩过的坑：早期写成「预算30万；交付日期12月20日」，之后只改日期就必须整条作废。现在拆成两条：
+
+```
+D-0007  projecta.budget    = 60万
+D-0009  projecta.delivery  = 12月15日
+```
+
+改日期时预算不受影响——实测验证过。
+
+**`status` 的四个取值**：
+
+| 值 | 含义 | 谁能进入 |
+|---|---|---|
+| `active` | 生效中，可被检索 | 写入 / revert 恢复 |
+| `superseded` | 被新决策覆盖，不检索 | `write_decision()` 自动 |
+| `duplicate` | 去重时判定的重复 | `dedupe` |
+| `reverted` | 写入错误，已回滚 | `revert_decision()` |
+
+**reverted 的转移规则**（早期未定义，2026-12-04 补）：
+
+`revert_decision(did, reason)` 沿 `supersedes` 链**回退恰好一步**，把被覆盖的条目恢复 `active`，除非该维度已被其他 active 条目接管。
+
+例：
+
+```
+D-0001  superseded  50万
+D-0002  superseded  60万
+D-0003  active      错误值99万
+
+revert_decision("D-0003")
+→ D-0003  reverted   错误值99万
+→ D-0002  active     60万        ← 回退一步，不是全部回滚
+```
+
+**为什么只退一步**：用户要撤销的是"最后一次错误写入"，不是要回到最初状态。全退会丢掉中间的正确演进。
+
+**supersede 是写入的副作用**，不是模型的职责。`write_decision()` 内部按以下顺序找覆盖目标：
+
+1. 显式传入的 `supersedes`
+2. 同 `topic_key` 的 active 条目
+3. 同 `topic` 字符串的 active 条目
+
+全部确定性，不做语义猜测。
+
+**幂等**：同 key 同值不新建行（`_same_value()` 会 unicode 归一化后比较）。
+
+**事实**（`facts.json`）：没有 key/dimension 结构的稳定信息，如路径、版本号。
+
+```json
+{
+  "项目路径": {
+    "value": "D:\\work\\puppet",
+    "ts": "12-04 10:00",
+    "history": [
+      {"value": "D:\\work\\puppet-old", "ts": "11-28 09:00", "replaced": "12-04 10:00"}
+    ]
+  }
+}
+```
+
+**facts 也有纠错机制**（早期缺失，2026-12-04 补）：
+
+- `write_fact()` 覆盖前把旧值压入 `history`（最多 10 条）
+- `fact_history(key)` 读历史
+- `revert_fact(key, steps)` 逐步回退
+
+设计上比 decisions 轻：facts 不竞争，只有"纠正"没有"supersede"，所以用历史列表而非状态机。但同样不允许静默覆盖——否则路径写错、版本号过时都无法回溯。
+
+### L2 — 事件日志（`events/YYYY-MM-DD.md`）
+
+**只追加，永不删除，永不重写。**
+
+```markdown
+**11:50 turn**
+**U**：项目C预算120万，负责人王五。记录一下。
+**A**：已记录两条。
+
+**11:50 toolcards**
+**工具卡片**：
+- [T-9a8d6b87] write_decision(...) -> ok=True, id=D-0014
+```
+
+**作用**：证据锚点。decision 是重构后的结论，可能被后续覆盖改错；events 是原始痕迹，保证 `dream` 整理错了能重来。
+
+**不整体注入窗口**。只在检索时用来算「这条结论有几处证据」（`evidence_count`）。
+
+### L3 — 索引（`index.md`）
+
+每行一条，纯关键词可命中：
+
+```
+[D-0007] 项目A预算: 60万 | key:projecta.budget | ev:项目A启动会 | tags:项目,预算
+[F:项目路径] D:\work\puppet | key:- | ev:- | tags:项目,路径,work
+```
+
+**为什么单行**：索引只做入口，不承担事实。多行 frontmatter 会让索引本身变成需要读的文件，违背「先命中再取内容」。
+
+`rebuild_index()` 在每次写决策/事实后自动重建。只收 `active` 条目。
+
+---
+
+## 四、检索：从关键词到组块
+
+### 完整流程
+
+```
+用户任务
+  ↓
+search()          关键词匹配 index.md，事件锚点双倍加权，乘强度权重
+  ↓
+_matched_rows()   命中的索引行还原为结构化记录（决策记录 / 事实）
+  ↓
+_root_of()        提取实体根：projecta.budget → projecta
+  ↓
+build_chunks()    按根分组，每组压成一行多维度
+  ↓
+recall_block()    拼成 [MEM] 块，最多 3 个组块
+  ↓
+注入系统提示词
+```
+
+### 权重计算
+
+`search()` 的排序键是三段：
+
+```python
+score = (关键词命中数 + 2 × 事件命中数) × 强度权重
+排序： score 降序 → 事件命中降序 → 行号降序（近因）
+```
+
+**事件双倍加权**的依据：人脑用事件找时间。实测同一批数据：
+
+| 检索词 | 命中 |
+|---|---|
+| 「退款 联调」（事件） | 2 条，`ev=2` |
+| 「12月4日」（日期） | **0 条** |
+
+### 组块化（关键）
+
+**改前**——两条散装片段，还带原文粘贴：
+
+```
+· D-0014: 项目C预算: 120万  (证据: 负责人 王五。## 11:50 toolcards **工具卡片**...)
+· D-0013: 项目B预算: 85万
+```
+
+**改后**——三个组块，每个实体一行：
+
+```
+· [projectb] delivery=1月15日; owner=李四; budget=85万
+· [projecta] delivery=12月15日; budget=60万
+· [projectc] owner=王五; budget=120万
+```
+
+**收益**：
+
+| 维度 | 改前 | 改后 |
+|---|---|---|
+| 信息单元 | 2 条零散事实 | 3 个完整实体 |
+| 每个实体的维度数 | 1 | 2-3 |
+| 原文污染 | 有（120 字符 transcript） | 无 |
+
+**预算**：
+
+```python
+CHUNK_ROOT_MAX     = 5   # 绝对上限（人脑 3-5 组块）
+CHUNK_ROOT_DEFAULT = 3   # 常规轮次
+CHUNK_VALUE_CAP    = 80  # 单维度截断（6K 下从 60 提到 80）
+CHUNK_TOTAL_CAP    = 320 # 单组块上限不变，避免组块膨胀
+```
+
+### 运行时 token 预算守卫
+
+字符上限（`CHUNK_TOTAL_CAP=320`）只是 token 的粗略代理——中文约 1.5-2 字符/token，英文约 4 字符/token。所以 `recall_block()` 出口有一道硬校验：
+
+```python
+MEM_TOKEN_BUDGET = 1200
+
+def estimate_tokens(text):
+    cjk = sum(1 for ch in text if "\u4e00" <= ch <= "\u9fff")
+    return cjk + (len(text) - cjk) // 4
+
+# 超预算就按优先级从尾部丢组块
+while kept:
+    block = "[MEM]\n" + "\n".join("· " + c for c in kept)
+    if estimate_tokens(block) <= budget:
+        return block
+    kept.pop()
+```
+
+**为什么要自己兜底**：超预算时框架会从**尾部**截断，而尾部是输出预留区——等于砍掉模型的回答空间，而不是丢一条低优先级记忆。自己丢组块是可控的等价替代。
+
+实测裁剪行为：
+
+| budget | 保留组块 | est |
+|---|---|---|
+| 999 | 3 | 41 |
+| 30 | 2 | 30 |
+| 20 | 1 | 17 |
+| 12 | 0 | 0 |
+
+最高分的组块永远优先保留。
+
+### 空手而归是特性
+
+没命中就返回空列表，不注入占位内容。
+
+**未命中的记忆不消耗 token**，这是小窗口下唯一可持续的「无限记忆」幻觉。
+
+---
+
+## 五、三层强度
+
+### 为什么要分三层
+
+如果只加一个命中计数器，那模型的是「优先级」，不是「记忆强度」。文档明确指出强化在三层同时发生，而权重是**最表层、最容易模拟、也最容易强化错误**的那层。
+
+### L1 — 检索路径
+
+**命中计数**：
+
+```python
+hit_w = log1p(hit)      # 0, .69, 1.10, 1.39... 饱和增长
+```
+
+用 log 是因为线性增长会让一条老记忆永久霸榜。
+
+**间隔效应**：
+
+```python
+SPACING_MIN_HOURS = 6.0
+```
+
+同一 6 小时内的重复召回**不涨权重**，只刷新时间戳。
+
+依据：分散重复比集中重复有效（每次之间发生了离线巩固）。如果在一次会话里反复命中同一条就猛涨分，模型的是「被反复搜索」而不是「重要」。
+
+**衰减**：
+
+```python
+HALF_LIFE_DAYS = 14.0
+decay = 0.5 ** (age_days / 14)
+```
+
+从未用过的条目从 `0.35` 起步（存在但弱），用过的新鲜条目从 `1.0` 起。
+
+### L2 — 表征
+
+**线索累积**：每次成功召回可以带上当时的表面形式，最多 8 个。
+
+```python
+cue_w = 0.15 * min(len(cues), 6)
+```
+
+依据：皮层表征会变得多线索冗余。一个概念被「退款」「联调」「幂等」都触发过，就比只有一个入口的概念更容易召回。
+
+**验证计数**：结论被新证据再次确认。
+
+```python
+ver_w = 0.25 * min(verified, 4)
+```
+
+这是内容质量的代理指标——权重说「召回得多」，验证说「核对过」。
+
+### L3 — 系统巩固
+
+`promote_candidates(min_hit=3, min_verified=2)` 返回强度够高的条目。
+
+**已接线**（2026-12-04）：`run_dream()` 在组装 prompt 前调用它，把高权重条目在 active 列表里标注出来：
+
+```
+D-0007 | key:projecta.budget | 项目A预算 = 60万   <-- 高权重(命中5/验证2)
+```
+
+效果是**整理时的检查优先级**：这些条目反复被用到，值得优先检查是否该合并、拆分或提升为 fact。不改变 dream 的整体流程，只加一个排序信号。
+
+**注意**：加权是 L1，知道**何时该重写结构**是 L3，这个决定属于 dream，不属于 strength。接线前 L3 只是个统计函数，强度模型实际退化成两层。
+
+### 完整公式
+
+```python
+score = (1.0 + log1p(hit) + 0.15*min(cues,6) + 0.25*min(verified,4)) * decay
+```
+
+上限约 3.1。再乘查询匹配分才是最终排序键。
+
+实测：
+
+```
+D-0001 召回 5 次  hit=5  score=3.09
+D-0002 未召回      hit=0  score=0.35
+检索排序：D-0001 从 1.05 反超到 9.28
+```
+
+### 关键：强度中性
+
+**这是最容易搞错的一点。**
+
+实测：一条错误决策（「不需要幂等」）反复召回 5 次后 `score=2.94`，与正确内容**同权**。
+
+这意味着：
+
+- 加权机制**不保证**强化的是对的东西（illusory truth effect）
+- 正确性必须靠 events 证据源和 supersede 兜底
+- **绝不能**让 `search()` 自动记召回
+
+### 只记成功召回
+
+`reinforce(ids, cues)` **必须显式调用**，只在这轮真的用到了记忆之后。
+
+| 概念 | 定义 | 是否涨分 |
+|---|---|---|
+| 暴露 | 在索引里被关键词匹配到 | ❌ |
+| 成功提取 | 注入的内容实际影响了答案 | ✅ |
+
+文档明确说：重复阅读带来的熟悉感（fluency）不等于可检索性。
+
+**当前 `reinforce()` 没有调用点**，这是刻意的。判断「这轮是否真用到了记忆」没有可靠的自动方法，误记等于把暴露当提取——正是文档警告的错误。宁可先不记。
+
+---
+
+## 六、写入防护（`write_guard.py`）
+
+自主写入会把粒度混乱指数级放大，所以在写入前加一道确定性校验。
+
+### 四种判定
+
+| verdict | 条件 | 行为 |
+|---|---|---|
+| `accept` | key 规范，值单维度 | 写入 |
+| `alias` | key 碎片可归并 | 归并后写入 |
+| `reject` | 值含多个维度 / key 为空 | 拒绝，返回拆分建议 |
+| `review` | key 缺维度段 | 进待审队列，不污染库 |
+
+### 多维度检测
+
+```python
+count_dimensions("预算30万；交付日期12月20日")  # → 2
+```
+
+按 `；` `;` `、` 切分，检查每段是否像真实赋值（含数字/金额/时间单位）。
+
+命中就拒绝，并在返回值里给出 `segments: ["预算30万", "交付日期12月20日"]`，让模型知道怎么拆。
+
+### key 碎片归并
+
+```python
+squash("project.a.budget") == squash("projecta.budget")  # "projectabudget"
+```
+
+压缩后相同就归并到已存在的 key，记入 `key_aliases.json`。
+
+用例：
+
+| 输入 | 结果 |
+|---|---|
+| `projectA.budget` | `projecta.budget` |
+| `project.a.budget` | 归并 |
+| `project-a-budget` | 归并 |
+| `budget` | review（缺维度） |
+| `""` | reject |
+
+---
+
+## 七、整理（`dream.py`）
+
+### 触发条件
+
+任一满足：
+
+- 新增事件 ≥ 8 条
+- 空闲 ≥ 6 小时且有待整理事件
+- 显式 `--force`
+
+### 关键：游标必须切输入
+
+**踩过的坑**：早期每次重读全部历史，把旧值当新信息重新提取，覆盖了当前正确值。
+
+实例：预算已改到 60万，dream 从旧事件翻出 50万 又写了一遍。
+
+修法：`read_events_since(skip_turns)` 按块切片，游标推进**实际消费**的块数。
+
+**游标只计数不切片是错的**——这是数据静默回退的根源。
+
+### 提取写入必须过 write_guard
+
+**早期缺陷**（2026-12-04 修）：`dream.py` 直接调 `m4.write_decision()`，**绕过了 write_guard**。
+
+后果很具体：模型输出「预算30万；交付日期12月20日」这种多维度值会直接进库，粒度铁律在**唯一无人值守的路径上失效**。
+
+现在：
+
+```python
+verdict = wg.check(tkey, topic, value, m4.load_decisions())
+
+if verdict["verdict"] == "reject":
+    segs = verdict.get("segments") or []
+    if len(segs) >= 2:
+        # 按 segments 拆分重试，每段一条决策
+        for i, seg in enumerate(segs, 1):
+            ...
+    else:
+        rejected_d.append(...)      # 无法拆分的进拒绝列表
+```
+
+**reject 时不丢弃**，而是用返回的 `segments` 做二次拆分。拆分后的 key 加索引后缀（`projecta.budget.1`、`.2`）。
+
+review 判定进待审队列，和实时写入一致。
+
+### 两阶段输出
+
+| 阶段 | 输出 | 是否执行 |
+|---|---|---|
+| 提取 | 新决策 / 新事实 | ✅ 写入（过 write_guard） |
+| 合并建议 | `[{keep, drop, reason}]` | ❌ 只建议 |
+
+合并只建议不执行，观察够了再开自动。
+
+### thinking 必须关
+
+```python
+"chat_template_kwargs": {"enable_thinking": False}
+```
+
+不加的表现：返回空字符串。日志显示 `n_gen=800` 但 content 为空——800 token 全花在思考上，正文一个字没出。
+
+加了之后同一个请求只用了 6 token 就输出正确 JSON。
+
+---
+
+## 八、场景 Profile（2026-12-04）
+
+### 两个正交的维度
+
+预算现在是两维的，两者独立：
+
+| 维度 | 取值 | 由谁决定 |
+|---|---|---|
+| **Tier** | design / safe | 机器压力（`note_context_usage` 实测） |
+| **Profile** | general / novel | 任务类型（用户选择） |
+
+Tier 决定「收紧多少」，Profile 决定「内部怎么分配」。两者都遵守同一条纪律：
+
+```
+输入 + 输出预留 <= 6000
+输出预留 >= 2000
+```
+
+校验在 `profiles.validate()`，不满足就报错，而不是运行时静默变形。
+
+### 两套 Profile
+
+| 用途 | general | novel |
+|---|---|---|
+| 系统 + 状态 | 900 | 900 |
+| 最近对话 | **1200** | **0** |
+| 原文块 | — | **2500** |
+| 检索 | **1800** | **500** |
+| 组块上限 | 5 | 2 |
+| 输出预留 | 2000 | 2000 |
+| **合计** | **5900** | **5900** |
+
+**总盘子完全相同，只是拼图换了位置。**
+
+### 小说模式为什么敢这么调
+
+**砍掉最近对话**：读长文是单向流，没有「多轮对话」可言。原文块本身就是当前唯一的上下文，读完提炼进状态卡后原文就该丢掉。状态卡代替了历史。
+
+**检索从 1800 砍到 500**：通用任务里用户随时可能跨领域提问；读小说时任务极度聚焦（读懂当前 1500 字），只需拉当前出场人物的卡片。
+
+**原文块 2500 不能砍**：砍了就没得读，所以它不在降级阶梯里。
+
+### 降级阶梯
+
+```
+1. 检索     1800 → 900（general） / 500 → 300（novel）
+2. 最近对话  1200 → 600，4 轮 → 2 轮
+3. 伏笔     400 → 200
+4. 原文块   ← 永不砍
+5. 输出预留 ← 永不砍（低于 2000 时 medium 的思考会挤掉正文）
+```
+
+### 叙事记忆层（`src/memory/narrative.py`）
+
+小说的记忆结构和代码任务不同。代码记「决策和事实」，小说记「叙事状态、人物关系、伏笔」。
+
+| 层 | 文件 | 内容 |
+|---|---|---|
+| L0 | `narrative.md` | READ / SCENE / CAST / CONFLICT / LAST |
+| L1 | `entities.json` | 人物卡，关系**版本化** |
+| L1.5 | `foreshadows.json` | 伏笔埋设/回收 |
+| L2 | `events/<book>/<ch>.md` | 原文块，只追加 |
+| L3 | 关键词索引 | 按人物/地点/事件，**不按章节号** |
+
+**L0 叙事状态卡**：
+
+```
+READ: 第12章第3段
+SCENE: 医院走廊，深夜
+CAST: 林夏、陈默
+CONFLICT: 林夏发现陈默隐瞒了诊断书
+LAST: 陈默说"我只是不想你担心"后转身离开
+```
+
+**L1 关系版本化**——最容易做错的一点。林夏对陈默从「信任」变成「信任动摇」是**变化**，不是替换：
+
+```python
+add_relation("林夏", "陈默", "恋人", "信任", "第1章")
+add_relation("林夏", "陈默", "恋人", "信任动摇", "第12章")
+# 内部：旧行打上 until="第12章"，新行追加
+# current_relations("林夏") 只返回活的"信任动摇"
+```
+
+实测：保留 2 条历史，当前只取最新状态。
+
+**读者认知 vs 角色认知**——信息不对称是小说的张力来源：
+
+```json
+"林夏": {
+  "knowledge": ["知道陈默隐瞒病情"],
+  "unknown_to_character": ["陈默已确诊"]
+}
+```
+
+混淆这两者，回答「林夏现在知道什么」会剧透或答错。
+
+**L1.5 伏笔追踪**：
+
+```json
+"F-007": {"desc": "陈默抽屉里的药瓶", "planted": "第3章", "status": "unresolved"}
+"F-003": {"desc": "母亲的旧照片", "planted": "第1章", "status": "resolved",
+          "resolved_at": "第9章", "payoff": "照片背面有地址"}
+```
+
+不追踪伏笔，读到后面会漏掉作者的暗示。
+
+### 分块：按段落切，不按字数切
+
+```python
+split_blocks(text, chars=1500)
+```
+
+硬按字符数切会落在句子中间，模型从断裂处开始读会误读。累计整段直到超过上限，保证每块开头是自然边界。
+
+8K 下原文块预算约 2500 token ≈ 1200-1600 中文字。30 万字的小说约 200-250 块，也就是 200-250 次调用——这是 8K 读长篇的真实成本。
+
+### 三个必须防的坑
+
+| 坑 | 后果 | 防法 |
+|---|---|---|
+| 只存摘要不留原文 | 人物关系提炼错了无法回溯 | L2 原文块只追加，永不改写 |
+| 关系覆盖而非版本化 | 丢掉「变化」这个信息 | `relations` 数组带 `since`/`until` |
+| 混淆读者已知与角色已知 | 回答角色认知时剧透或答错 | 两个独立字段 |
+
+### UI
+
+模型面板新增「场景」下拉，切换即写入 `settings.json`，下个任务生效。状态栏显示当前 profile 的完整预算分配。
+
+---
+
+## 九、调用点
+
+三个地方组装系统提示词，都用组块化接口：
+
+| 文件 | 场景 |
+|---|---|
+| `src/ui/worker.py` | GUI 里发任务 |
+| `src/harness.py` | CLI 模式 |
+| `src/control_api.py` | HTTP `/task` 端点 |
+
+三处代码一致：
+
+```python
+chunks = mstore.build_chunks(task)
+snippets = [c["text"] for c in chunks]
+
+parts = [SYSTEM_PROMPT, "[STATE] " + state_line]
+if snippets:
+    parts.append("[MEM]\n" + "\n".join("· " + s for s in snippets))
+```
+
+`control_api.py` 的 `GET /memory/search` 端点仍用旧的 `search()` + `resolve()`，因为它要返回原始片段供调试。
+
+---
+
+## 十、公开 API
+
+### `memory_store`
+
+| 函数 | 用途 |
+|---|---|
+| `parse_state()` / `set_state(task, done, nxt)` | L0 读写 |
+| `write_decision(topic, value, topic_key, event)` | L1 写入（自动 supersede） |
+| `write_fact(key, value, source)` | L1 事实（带历史） |
+| `fact_history(key)` | 读事实历史 |
+| `revert_fact(key, steps)` | 事实回退 |
+| `revert_decision(did, reason)` | 决策回滚（沿链退一步） |
+| `append_event(text, role)` | L2 追加 |
+| `rebuild_index()` | L3 重建 |
+| `search(query, top_k)` | 关键词检索（返回索引行） |
+| `resolve(line)` | 索引行 → 片段（证据只报计数） |
+| `build_chunks(query, max_roots)` | **组块化召回（推荐）** |
+| `recall_block(query, token_budget)` | 直接返回 `[MEM]` 块（带预算守卫） |
+| `estimate_tokens(text)` | 混合中英文的 token 估算 |
+| `reinforce(ids, cues)` | 记录成功召回（需显式调用） |
+| `verification_bonus(did)` | L2 验证计数 |
+| `promotion_candidates()` | L3 提升候选 |
+| `active_decisions()` | 所有 active 条目 |
+
+### `strength`
+
+| 函数 | 用途 |
+|---|---|
+| `score(did)` | L1 检索权重 |
+| `record_recall(did, cues)` | 记一次成功召回（含间隔判定） |
+| `record_verification(did)` | L2 验证 |
+| `decay_factor(last_ts)` | 衰减因子 |
+| `promote_candidates()` | L3 候选 |
+| `stats()` | 统计 |
+
+### `write_guard`
+
+| 函数 | 用途 |
+|---|---|
+| `check(key, topic, value, decisions)` | 四态判定 |
+| `queue_review(...)` | 进待审队列 |
+| `list_reviews()` | 读待审 |
+
+### `dream`
+
+| 函数 | 用途 |
+|---|---|
+| `should_run(events, hours)` | 是否该跑 |
+| `run_dream(force)` | 执行整理 |
+
+---
+
+## 十一、已知限制
+
+| 项 | 状态 |
+|---|---|
+| `reinforce()` 无调用点 | 缺可靠的「是否用到」信号，故意留空 |
+| 检索靠关键词，无向量 | 小窗口下 embedding 的收益不抵延迟和复杂度 |
+| 索引全量重建 | 条目上千后会变慢，届时需增量更新 |
+| 合并建议要人工确认 | 观察够再开自动 |
+| key 归并只记日志，不进 review | `squash()` 理论上可能合并语义无关的 key（`ab.c` 与 `a.bc` 都变 `abc`），但概率极低；先进日志观察 |
+| 衰减 14 天半衰期统一 | 长期项目可能偏短，但无数据前不改；未来可按决策类型区分 |
+| `_root_of()` 粒度偏粗 | `order.service.refund` 的 root 是 `order`，可能合并过多维度。4K 下粗一点反而省 token，是有意取舍 |
+| 事件日志按日期分文件 | 几十个文件没问题，上百个时需日期→事件锚点映射 |
+
+---
+
+## 十二、Memory 2.0 — P0 加固（2026-12-05）
+
+外部评审（三份文档）的核心结论：**瓶颈已不是存储容量，而是记忆的
+真实性、检索召回质量、状态冲突处理、跨会话组织。**
+
+评审给出的四个阶段：
+
+| 优先级 | 内容 |
+|---|---|
+| **P0** | 并发隔离、预算单一来源、评测基线 |
+| P1 | 来源追踪与可信度、dream 变更提案、Global/Project/Session |
+| P2 | BM25 混合检索、两级组块、强度模型收敛 |
+| P3 | 生命周期管理（归档/失效/删除）、关系边 |
+
+**本轮只做了 P0 的三项**，其余留待后续。
+
+### P0-1 并发安全
+
+**问题**：路径是模块级变量，`set_session()` 直接重绑。实测这个应用同时
+可以有 **TaskWorker + 4 处 BgWorker + SnapWorker** 并行：
+
+```
+线程 A: set_session("A")
+线程 B: set_session("B")
+线程 A: write_decision(...)   ← 写进了 B 的目录
+```
+
+**修法**：加 `_SESSION_LOCK`（RLock），worker 在整轮任务期间持有：
+
+```python
+# memory_store.py
+_SESSION_LOCK = threading.RLock()
+
+class session_scope:
+    def __enter__(self):
+        _SESSION_LOCK.acquire()
+        set_session(self._sid)
+    def __exit__(self, *exc):
+        set_session(None)
+        _SESSION_LOCK.release()
+
+# worker.py _run()
+mstore._SESSION_LOCK.acquire()
+self._session_locked = True
+mstore.set_session(sid)
+...
+
+# worker.py run() 的 finally
+if self._session_locked:
+    mstore.set_session(None)
+    mstore._SESSION_LOCK.release()
+```
+
+**为什么持整轮而不是只持绑定那一下**：其他 worker 会在本轮中途重绑路径。
+
+**实测**：6 线程并发各写自己的会话，全部落到正确目录。
+
+完整的解法是实例化 `MemoryStore(scope=...)`，但要改约 60 个调用点。
+锁在本代码库的访问模式（短、同步的文件操作）下给出同等保证。
+
+### P0-2 预算单一来源
+
+**问题**：`tier_budget()` 读模块级 `MEM_TOKEN_BUDGET`，worker 另外调
+`profiles.resolve()` —— 两个独立数字恰好都等于 1800，改一个就会静默不一致。
+
+**修法**：`tier_budget()` / `tier_roots()` 委托给 `profiles.py`：
+
+```python
+def tier_budget(profile="general"):
+    import profiles as _p
+    return _p.resolve(profile, current_tier())["retrieval"]
+```
+
+`MEM_TOKEN_BUDGET` 降级为「profiles 无法导入时的兜底」。
+
+`profiles.py` 现在是预算表的**唯一真源**。
+
+### P0-3 写入原子性
+
+**问题**：`open(path, "w")` 先截断再写。进程在两者之间死掉（Ctrl-C、
+OOM、崩溃），`decisions.json` 就是空文件或半截 —— 而它是所有决策的唯一副本。
+
+**修法**：tmp + `os.replace`（同卷上原子）：
+
+```python
+def _atomic_write_json(path, data):
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+```
+
+覆盖了 `save_decisions` / `save_facts` / `write_state` / pressure。
+现在全文件只剩原子写内部一处 `json.dump`。
+
+**实测**：存在残留 `.tmp` 时原文件仍可正常解析。
+
+### 尚未做（评审建议，按优先级）
+
+| 项 | 说明 |
+|---|---|
+| 评测基线 | 固定测试集 + Recall@K/Precision@K/MRR/Token Cost。**评审认为这比继续加功能更重要** |
+| 来源追踪 | 每条加 `source_type` / `confidence` / `verification_status`，把「强度」和「可信度」分开 |
+| dream 变更提案 | 现在「值与 active 不同就跳过」会漏掉合法更新。应改为 new/update/confirm/conflict/ignore 五态 |
+| Global/Project 作用域 | 用户偏好、项目约定这类「跨会话但非全局」的信息目前无处安放 |
+| BM25 检索 | 替代纯子串匹配，配同义词表 |
+| 两级组块 | `order.service.refund` 归到 `order` 粒度过粗，应到 `order.service` |
+
+**评审明确建议不要动**：向量数据库、事件日志不可变、dream 自动合并、
+为了塞满 8K 增加注入量、增加更多强度参数。
+
+---
+
+## 十三、如果要改，先看这些
+
+### 改检索维度
+
+先读 `search()` 的三段排序键。事件加权是 `2 * ev_hits`，改这个系数会影响「事件 vs 关键词」的相对重要性。
+
+### 改组块粒度
+
+`CHUNK_ROOT_MAX`（当前 5）直接对应窗口占用上限。默认用 `CHUNK_ROOT_DEFAULT`（3）换取冗余，只有长文阅读等场景才拉满 5。
+
+`_root_of()` 决定什么算「同一实体」。当前规则：`topic_key` 取第一个点号前的段；没有 key 就按 `的` `：` 空格切。
+
+### 改强度公式
+
+`strength.score()` 里四个系数（hit / cue / verified / 1.0 基数）互相牵制。改任何一个都要重新验证「错误内容同权」这个性质是否还在预期内。
+
+### 加新的存储层
+
+现有四层的职责边界：
+
+| 层 | 职责 | 不可违反的约束 |
+|---|---|---|
+| L0 | 当前状态 | 必须三行、单行、可解析 |
+| L1 | 结构化结论 | 一维度一条、可覆盖 |
+| L2 | 原始证据 | 只追加、永不删改 |
+| L3 | 检索入口 | 单行、只收 active |
+
+新加的东西先想清楚属于哪一层。混层会破坏「索引可检索 / 结论可覆盖 / 证据不可变」的分离。

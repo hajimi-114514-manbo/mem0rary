@@ -1,0 +1,135 @@
+# run-ui.py - bootstrap for launching the GUI under pythonw
+#
+# pythonw has no stdout, so any startup failure is silent. This wrapper redirects
+# stderr to a log file before importing the app, which is what makes a broken
+# launch diagnosable at all.
+import os
+import sys
+import traceback
+
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+LOGP = os.path.join(ROOT, "logs", "ui-run.log")
+os.makedirs(os.path.dirname(LOGP), exist_ok=True)
+
+# hard requirement: the GUI must never inherit an offscreen platform from the
+# parent environment, or it renders to a buffer and no window appears
+os.environ.pop("QT_QPA_PLATFORM", None)
+os.environ.setdefault("QT_ENABLE_HIGHDPI_SCALING", "1")
+
+for sub in ("ui", "core", "memory", "tools"):
+    p = os.path.join(ROOT, "src", sub)
+    if p not in sys.path:
+        sys.path.insert(0, p)
+
+
+def set_app_user_model_id(app_id="Bonsai.Harness.1"):
+    """Tell Windows which shortcut this process belongs to.
+
+    Without an explicit AppUserModelID the taskbar groups pythonw.exe under
+    pythonw.exe's own icon, so setWindowIcon() never reaches it. Setting the id
+    makes the shell look up the matching .lnk and inherit its icon.
+    Must run before any window is created.
+    """
+    try:
+        import ctypes
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(
+            ctypes.c_wchar_p(app_id))
+        return True
+    except Exception:
+        return False
+
+
+set_app_user_model_id()
+
+
+def ensure_control_api():
+    """Start the control API if it is not already listening.
+
+    The GUI is now launched directly from a .lnk rather than through the VBS
+    wrapper, so the API has to be brought up here to keep both alive together.
+    """
+    import socket
+    import subprocess
+
+    port = int(os.environ.get("BONSAI_CTL_PORT", "8099"))
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.settimeout(0.4)
+        if s.connect_ex(("127.0.0.1", port)) == 0:
+            return False  # already running
+
+    api = os.path.join(ROOT, "src", "control_api.py")
+    if not os.path.isfile(api):
+        return False
+    try:
+        subprocess.Popen(
+            [sys.executable.replace("python.exe", "pythonw.exe"), api],
+            cwd=ROOT,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return True
+    except Exception:
+        return False
+
+
+def main():
+    with open(LOGP, "w", encoding="utf-8") as f:
+        f.write("python: %s\n" % sys.executable)
+        f.write("cwd: %s\n" % os.getcwd())
+        f.write("QT_QPA_PLATFORM: %r\n" % os.environ.get("QT_QPA_PLATFORM"))
+
+    try:
+        import theme
+        import app as appmod
+        from PySide6.QtWidgets import QApplication
+        from PySide6.QtCore import Qt
+    except Exception:
+        with open(LOGP, "a", encoding="utf-8") as f:
+            f.write("IMPORT FAILED\n" + traceback.format_exc())
+        return 1
+
+    try:
+        with open(LOGP, "a", encoding="utf-8") as f:
+            f.write("imports OK\n")
+
+        started_api = ensure_control_api()
+        with open(LOGP, "a", encoding="utf-8") as f:
+            f.write("control api started: %s\n" % started_api)
+
+        # Force this process into dark mode BEFORE any window exists.
+        #
+        # No system backdrop is used (Mica was removed), but ForceDark still
+        # matters: it makes the native window chrome -- the taskbar preview, the
+        # system scrollbars Qt falls back to, and the title-bar buttons -- render
+        # dark instead of following the light system theme.
+        try:
+            import appmode
+            forced = appmode.force_dark()
+            with open(LOGP, "a", encoding="utf-8") as f:
+                f.write("force_dark: %s\n" % forced)
+        except Exception:
+            with open(LOGP, "a", encoding="utf-8") as f:
+                f.write("force_dark failed\n" + traceback.format_exc())
+
+        QApplication.setHighDpiScaleFactorRoundingPolicy(
+            Qt.HighDpiScaleFactorRoundingPolicy.PassThrough)
+        qapp = QApplication(sys.argv)
+        qapp.setStyleSheet(theme.qss())
+
+        w = appmod.HarnessWindow(probe_resident_model=True)
+        w.show()
+
+        with open(LOGP, "a", encoding="utf-8") as f:
+            f.write("window shown %dx%d\n" % (w.width(), w.height()))
+
+        code = qapp.exec()
+        with open(LOGP, "a", encoding="utf-8") as f:
+            f.write("exec returned %s\n" % code)
+        return code
+    except Exception:
+        with open(LOGP, "a", encoding="utf-8") as f:
+            f.write("RUNTIME FAILED\n" + traceback.format_exc())
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

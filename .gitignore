@@ -1,0 +1,32 @@
+﻿# 运行时数据（含真实会话与记忆，不入库）
+data/
+logs/
+
+# 备份
+backups/
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.pytest_cache/
+
+# 临时
+*.tmp
+*.log
+
+# 编辑器
+.vscode/
+.idea/
+*.swp
+
+# 从 DSH app.asar 提取的参考源码（MIT，但属第三方分发，不入库）
+docs/dsh-reference/
+
+# DSH 内部结构提取脚本（针对 DSH 安装包，与本项目无关）
+docs/extract-asar.js
+
+# 开发过程的 UI 截图与测试图，不入库
+docs/*.png
+docs/*.jpg
