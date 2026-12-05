@@ -602,6 +602,7 @@ def run_dream(force=False, trigger_events=DEFAULT_TRIGGER_EVENTS,
             did, superseded = m4.write_decision(
                 topic, value, topic_key=verdict["key"],
                 source_type="dream",
+                memory_type=m4.infer_type(verdict["key"], topic, value),
                 evidence="events up to block %d" % (processed + fresh_blocks))
             applied_d.append((did, verdict["key"], value, superseded))
 

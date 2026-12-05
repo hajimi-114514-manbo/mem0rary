@@ -450,7 +450,8 @@ def source_confidence(source_type):
 
 
 def write_decision(topic, value, supersedes=None, topic_key=None, event=None,
-                   source_type="inferred", evidence=None, confidence=None):
+                   source_type="inferred", evidence=None, confidence=None,
+                   memory_type=None):
     """Granularity rule: one topic_key = one coverable dimension.
 
     Supersede resolution is deterministic:
@@ -512,9 +513,14 @@ def write_decision(topic, value, supersedes=None, topic_key=None, event=None,
                 pass
         return target, None
 
+    mtype = memory_type or infer_type(tkey, topic, value)
+    if mtype not in MEMORY_TYPES:
+        mtype = TYPE_FACT
+
     entry = {"topic": topic, "value": value, "status": "active", "ts": ts,
              "source_type": source_type,
              "confidence": round(conf, 2),
+             "memory_type": mtype,
              "verification_status": "unverified",
              "scope": _scope,
              "scope_id": _ACTIVE_SESSION or _scope,
@@ -1418,6 +1424,62 @@ def estimate_tokens(text):
     return cjk + rest // 4
 
 
+# --------------------------------------------------------------- memory types
+#
+# Until now "is this a standing instruction?" was answered by inspecting the key
+# string: keys starting with `user.` or `user.pref.` were treated as preferences.
+# That is a naming convention standing in for a data model, and it breaks the
+# moment a third kind appears:
+#
+#   user.timezone          a fact, but matches the prefix -> injected always
+#   policy.retention       a standing rule, but matches nothing -> never injected
+#
+# The reviewer's point: promote the convention to an explicit field so the answer
+# lives in the record, not in a regex.
+#
+#   preference  standing instruction, always injected (language, verbosity)
+#   constraint  a rule about what is allowed; retrieved by relevance, and the
+#               main consumer of retrieval hints
+#   fact        a value you look up (budget, path, version)
+#   note        free-form, low priority
+#
+# Type is assigned at write time and stored. Reading never guesses.
+TYPE_PREFERENCE = "preference"
+TYPE_CONSTRAINT = "constraint"
+TYPE_FACT = "fact"
+TYPE_NOTE = "note"
+
+MEMORY_TYPES = (TYPE_PREFERENCE, TYPE_CONSTRAINT, TYPE_FACT, TYPE_NOTE)
+
+# Types that must be present regardless of query relevance. A preference is not
+# an answer to anything -- "answer in Chinese" shares no characters with any
+# question, so relevance retrieval scores it zero.
+ALWAYS_ON_TYPES = (TYPE_PREFERENCE,)
+
+
+def infer_type(topic_key, topic, value):
+    """Best-effort type for callers that do not pass one.
+
+    Kept deliberately narrow: it only handles the two shapes that are obvious
+    from the data, and defaults to `fact`. Guessing wrong about a preference
+    means injecting something irrelevant every turn, so the fallback is the
+    quiet option.
+    """
+    key = (topic_key or "").lower()
+    val = str(value or "")
+
+    if key.startswith("user.pref.") or key.startswith("pref."):
+        return TYPE_PREFERENCE
+
+    # rule-shaped wording, same heuristic the hints layer uses
+    RULE_WORDS = ("只", "不", "必须", "禁止", "仅", "需", "应", "允许",
+                  "要求", "限制", "always", "never", "must", "only")
+    if len(val) >= 6 and any(w in val for w in RULE_WORDS):
+        return TYPE_CONSTRAINT
+
+    return TYPE_FACT
+
+
 # ------------------------------------------------------------ always-on prefs
 #
 # Global preferences are not answers to a question -- they are standing
@@ -1434,7 +1496,22 @@ def estimate_tokens(text):
 # So: preferences with the `user.pref.` or `user.` key prefix are always
 # included, subject to their own small token allowance, never dropped for
 # irrelevance.
-PREF_KEY_PREFIXES = ("user.pref.", "user.")
+PREF_KEY_PREFIXES = ("user.pref.", "user.")   # legacy fallback only
+
+
+def _row_type(row):
+    """Type of a stored row, with a fallback for records written before the field.
+
+    Old rows have no memory_type. Rather than migrate files, derive it once at
+    read time from the same rule the writer uses -- the value is stable, so this
+    is deterministic, and new writes carry the field so the fallback shrinks on
+    its own.
+    """
+    t = (row.get("memory_type") or "").strip()
+    if t in MEMORY_TYPES:
+        return t
+    return infer_type(row.get("topic_key", ""), row.get("topic", ""),
+                      row.get("value", ""))
 PREF_TOKEN_BUDGET = 240
 
 
@@ -1453,8 +1530,7 @@ def always_on_preferences(session_id=None, token_budget=None):
             with store.activate():
                 rows = active_decisions()
                 for did, row in rows:
-                    tkey = (row.get("topic_key") or "").strip()
-                    if not any(tkey.startswith(p) for p in PREF_KEY_PREFIXES):
+                    if _row_type(row) not in ALWAYS_ON_TYPES:
                         continue
                     collected.append({
                         "id": did,

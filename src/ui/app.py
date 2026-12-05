@@ -1050,9 +1050,11 @@ class HarnessWindow(QMainWindow):
             store = mstore.get_store("global")
             try:
                 with store.activate():
-                    mstore.write_decision(name, val, topic_key=key,
-                                          source_type="explicit_user",
-                                          evidence="用户手动添加于偏好面板")
+                    mstore.write_decision(
+                        name, val, topic_key=key,
+                        source_type="explicit_user",
+                        memory_type=mstore.TYPE_PREFERENCE,
+                        evidence="用户手动添加于偏好面板")
             except Exception as e:
                 QMessageBox.warning(dlg, "写入失败", repr(e))
                 return

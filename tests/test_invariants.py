@@ -352,6 +352,86 @@ def test_scope_isolation_under_random_ops():
     print("    4 个作用域交叉查询，无泄漏")
 
 
+# ===================================================== 4 memory types
+def test_only_preferences_are_always_on():
+    """INVARIANT: the always-on set is exactly the preference rows.
+
+    Under the old key-prefix rule this could not hold. `user.timezone` matches
+    `user.` so it was injected on every turn despite being a fact; a rule filed
+    under `policy.*` matched nothing so it was never injected despite being a
+    standing instruction. The explicit field makes the two agree.
+    """
+    _reset()
+    m.write_decision("回答语言", "默认中文", topic_key="user.pref.language",
+                     source_type="explicit_user",
+                     memory_type=m.TYPE_PREFERENCE)
+    m.write_decision("时区", "UTC+8", topic_key="user.timezone",
+                     source_type="explicit_user")          # fact, prefixed
+    m.write_decision("保留策略", "日志只保留七天", topic_key="policy.retention",
+                     source_type="explicit_user")          # rule, unprefixed
+
+    data = m.load_decisions()
+    pref_rows = [d for d, r in data.items()
+                 if m._row_type(r) == m.TYPE_PREFERENCE]
+
+    lines, _ = m.always_on_preferences(session_id="inv")
+    joined = "\n".join(lines)
+
+    for did, row in data.items():
+        topic = row.get("topic", "")
+        is_pref = did in pref_rows
+        present = topic in joined
+        assert present == is_pref, \
+            "%s(%s) type=%s 但注入=%s" % (
+                did, topic, m._row_type(row), present)
+
+    # the prefixed-but-factual row must NOT be always-on
+    assert "UTC+8" not in joined, "user.timezone 仍被无条件注入（前缀规则残留）"
+    print("    常驻集合 == preference 集合，user.* 事实不再误注入")
+
+
+def test_type_is_stable_across_reads():
+    """INVARIANT: reading a row's type twice gives the same answer."""
+    _reset()
+    m.write_decision("部署环境", "只部署到内网", topic_key="proj.deploy",
+                     source_type="explicit_user")
+    did = list(m.load_decisions())[0]
+    row = m.load_decisions()[did]
+    t1 = m._row_type(row)
+    t2 = m._row_type(row)
+    assert t1 == t2, "类型读取不稳定: %s vs %s" % (t1, t2)
+
+    # and a legacy row (field removed) still resolves deterministically
+    m.save_decisions({did: {k: v for k, v in row.items()
+                            if k != "memory_type"}})
+    t3 = m._row_type(m.load_decisions()[did])
+    assert t3 == t1, "老数据回退推断与显式结果不一致: %s vs %s" % (t3, t1)
+    print("    类型读取稳定，老数据回退一致 (%s)" % t1)
+
+
+def test_type_survives_supersede():
+    """INVARIANT: a new version carries a type; the old one keeps its own."""
+    _reset()
+    d1, _ = m.write_decision("回答语言", "默认中文",
+                             topic_key="user.pref.language",
+                             source_type="explicit_user",
+                             memory_type=m.TYPE_PREFERENCE)
+    d2, sup = m.write_decision("回答语言", "默认英文",
+                               topic_key="user.pref.language",
+                               source_type="explicit_user",
+                               memory_type=m.TYPE_PREFERENCE)
+    assert sup == d1, "未覆盖旧值"
+    data = m.load_decisions()
+    assert data[d2]["memory_type"] == m.TYPE_PREFERENCE
+    assert data[d1]["status"] == "superseded"
+    assert data[d1]["memory_type"] == m.TYPE_PREFERENCE, "旧版本类型被抹掉"
+
+    lines, _ = m.always_on_preferences(session_id="inv")
+    assert any("英文" in x for x in lines), "覆盖后新值未进入常驻"
+    assert not any("中文" in x for x in lines), "已废止的旧偏好仍被注入"
+    print("    版本链保留各自类型，常驻只含 active")
+
+
 # ------------------------------------------------------------------- runner
 def main():
     tests = [
@@ -365,6 +445,9 @@ def main():
         test_incremental_index_equals_full_rebuild,
         test_hint_write_invalidates_index,
         test_scope_isolation_under_random_ops,
+        test_only_preferences_are_always_on,
+        test_type_is_stable_across_reads,
+        test_type_survives_supersede,
     ]
 
     print("=" * 62)

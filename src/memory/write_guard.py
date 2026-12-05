@@ -308,6 +308,7 @@ def approve_review(index, topic_key=None, topic=None, value=None):
     # review instead of silently overwriting something the user confirmed.
     did, sup = m4.write_decision(tpc, val, topic_key=verdict["key"],
                                  source_type="explicit_user",
+                                 memory_type=m4.infer_type(verdict["key"], tpc, val),
                                  evidence="approved from review queue")
     q.pop(index)
     _save(REVIEWS, q)
