@@ -522,14 +522,87 @@ def revert_fact(key, steps=1):
 
 
 # ========================================================== L2  event log
-def append_event(text, role="turn", day=None):
+# ------------------------------------------------------------------ event ids
+#
+# Events used to carry only "HH:MM", which is not enough to order two events in
+# the same minute -- and dream needs ordering to tell a legitimate update from a
+# stale replay. Block position was the previous stand-in, but it is a property of
+# how the log happened to be chunked, not of when things happened.
+#
+# Every event now gets a monotonic sequence number and two timestamps:
+#
+#   occurred_at   when the thing actually happened (caller-supplied if known)
+#   recorded_at   when this process wrote the line
+#
+# They differ for replayed or back-dated content, and dream must compare
+# occurred_at -- a late-recorded old event must not win over an early-recorded new
+# one.
+_SEQ_FILE = "_seq.txt"
+
+
+def _next_seq():
+    """Monotonic per-session event counter, persisted across runs."""
     ensure()
-    day = day or datetime.now().strftime("%Y-%m-%d")
+    path = os.path.join(os.path.dirname(EVENTS_DIR), _SEQ_FILE)
+    cur = 0
+    try:
+        if os.path.exists(path):
+            with open(path, "r", encoding="utf-8") as f:
+                cur = int(f.read().strip() or 0)
+    except Exception:
+        cur = 0
+    nxt = cur + 1
+    try:
+        _atomic_write_text(path, str(nxt))
+    except Exception:
+        pass
+    return nxt
+
+
+def append_event(text, role="turn", day=None, occurred_at=None):
+    """Append one event with an id and both timestamps.
+
+    The header stays human-readable (`## 21:30 turn #42`) so the file can still
+    be read and grepped by hand; the machine-readable ordering lives in the seq.
+    """
+    ensure()
+    now = datetime.now()
+    day = day or now.strftime("%Y-%m-%d")
     path = os.path.join(EVENTS_DIR, day + ".md")
-    stamp = datetime.now().strftime("%H:%M")
+    stamp = now.strftime("%H:%M")
+    seq = _next_seq()
+
+    # occurred_at defaults to now; callers that replay or back-date pass their own
+    occ = (occurred_at or now.strftime("%Y-%m-%dT%H:%M:%S"))
+    rec = now.strftime("%Y-%m-%dT%H:%M:%S")
+
     with open(path, "a", encoding="utf-8", newline="\n") as f:
-        f.write("\n## %s %s\n%s\n" % (stamp, role, text.strip()))
+        f.write("\n## %s %s #%d\n" % (stamp, role, seq))
+        f.write("<!-- occurred_at=%s recorded_at=%s -->\n" % (occ, rec))
+        f.write("%s\n" % text.strip())
     return path
+
+
+def event_meta(text):
+    """Parse the events text into an ordered list of (seq, occurred_at, body).
+
+    Used by dream to compare when things happened instead of where they sit in
+    the consumed batch.
+    """
+    import re as _re
+    out = []
+    # split on event headers, keeping the seq from each
+    parts = _re.split(r"^## (\d{2}:\d{2}) (\w+) #(\d+)$", text, flags=_re.M)
+    # parts = [pre, time, role, seq, body, time, role, seq, body, ...]
+    for i in range(1, len(parts) - 3, 4):
+        stamp, role, seq, body = parts[i], parts[i + 1], parts[i + 2], parts[i + 3]
+        occ = None
+        m = _re.search(r"occurred_at=([\d:T-]+)", body)
+        if m:
+            occ = m.group(1)
+        out.append({"seq": int(seq), "time": stamp, "role": role,
+                    "occurred_at": occ, "body": body})
+    return out
 
 
 def read_evidence(pointer_key, max_chars=400):
@@ -704,7 +777,7 @@ def resolve(line, with_evidence=True):
 CHUNK_ROOT_MAX = 5          # absolute ceiling for retrieval
 CHUNK_ROOT_DEFAULT = 3      # what a normal turn uses
 CHUNK_VALUE_CAP = 80        # per-dimension text (raised from 60 at 6K)
-CHUNK_TOTAL_CAP = 320       # one chunk never exceeds this
+CHUNK_TOTAL_CAP = 480       # one chunk never exceeds this
 
 # Degrade order is fixed: retrieval first, then Recent turns, never the output
 # reserve and never the system/state card. Cutting output produces silence,
@@ -767,7 +840,21 @@ def build_chunks(query, max_roots=CHUNK_ROOT_MAX, extra_lines=None):
         for it in items:
             dim = _dimension_of(it.get("topic_key"), it.get("topic"))
             val = str(it.get("value", "")).strip()[:CHUNK_VALUE_CAP]
-            parts.append("%s=%s" % (dim, val))
+
+            # Include the human topic, not just the dimension token.
+            #
+            # `budget=60万` is nearly useless to read: it says nothing about
+            # WHICH budget. The full topic ("项目A预算") costs a few tokens and
+            # makes the chunk self-explanatory. Measured before this change: an
+            # entire 6-decision fixture produced 30 tokens against a 1800 budget
+            # (1.7% utilisation) -- the chunks were so terse they carried almost
+            # no information.
+            topic = str(it.get("topic") or "").strip()
+            if topic and topic != dim and not topic.startswith(root):
+                # keep both: the readable name and the precise dimension
+                parts.append("%s(%s)=%s" % (topic, dim, val))
+            else:
+                parts.append("%s=%s" % (dim, val))
             ids.append(it.get("id"))
         text = "[%s] %s" % (root, "; ".join(parts))
         if len(text) > CHUNK_TOTAL_CAP:

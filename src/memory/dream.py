@@ -78,22 +78,25 @@ ACTION_IGNORE = "ignore"      # older than active -- the genuine replay case
 
 
 def _build_event_seqs(raw_text, decisions):
-    """Map ("dec", value) -> ordinal of the event block containing it.
+    """Map ("dec", value) -> the event sequence number where it appeared.
 
-    The ordinal is what makes "newer vs older" a fact instead of a guess: if the
-    extracted value appears in a later block than the currently active one, the
-    log itself proves the update is legitimate.
+    Previously this returned the index of the text block, which depended on how
+    the log happened to be split -- not on when anything happened. Events now
+    carry a monotonic seq and an occurred_at, so ordering is a fact.
 
-    Keeps the FIRST occurrence -- an older mention must not be shadowed by a
-    later restatement of the same value.
+    Keeps the FIRST (lowest) seq: a value restated later must not look newer than
+    it is.
     """
-    blocks = raw_text.split("\n\n")
+    events = m4.event_meta(raw_text)
     seqs = {}
-    for idx, blk in enumerate(blocks, start=1):
+    for ev in events:
+        body = ev.get("body") or ""
         for d in decisions:
             v = (d.get("value") or "").strip()
-            if v and v in blk:
-                seqs.setdefault(("dec", v), idx)
+            if v and v in body:
+                key = ("dec", v)
+                if key not in seqs or ev["seq"] < seqs[key]:
+                    seqs[key] = ev["seq"]
     return seqs
 
 
@@ -141,7 +144,7 @@ def _classify_change(key, value, topic, event_seqs, processed, fresh_blocks,
         # the active value never appeared verbatim in the log (written some other
         # way); the new value is at least anchored, so treat it as newer
         return {"action": ACTION_UPDATE,
-                "reason": "现值不在事件流中，新值位于第 %d 块" % sv,
+                "reason": "现值不在事件流中，新值位于事件#%d" % sv,
                 "current": cur_val}
 
     # A later position is necessary but not sufficient: the incoming claim also
@@ -155,7 +158,7 @@ def _classify_change(key, value, topic, event_seqs, processed, fresh_blocks,
     if sv > sc:
         if new_conf >= m4.AUTHORITY_THRESHOLD or new_conf >= cur_conf:
             return {"action": ACTION_UPDATE,
-                    "reason": "新值(第%d块)晚于现值(第%d块)，来源 %s"
+                    "reason": "新值(事件#%d)晚于现值(事件#%d)，来源 %s"
                               % (sv, sc, source_type),
                     "current": cur_val}
         return {"action": ACTION_CONFLICT,
@@ -165,7 +168,7 @@ def _classify_change(key, value, topic, event_seqs, processed, fresh_blocks,
 
     if sv < sc:
         return {"action": ACTION_IGNORE,
-                "reason": "新值(第%d块)早于现值(第%d块)，疑似旧事件重放"
+                "reason": "新值(事件#%d)早于现值(事件#%d)，疑似旧事件重放"
                           % (sv, sc),
                 "current": cur_val}
 
