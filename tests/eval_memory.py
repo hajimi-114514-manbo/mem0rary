@@ -107,18 +107,50 @@ def run_retrieval(cases=None, k=3):
 
 
 def summarize(results):
+    """Metrics, computed the standard way.
+
+    Two corrections over the first version:
+
+    MRR used to average 1/rank only over the cases that were found. A miss
+    contributed nothing rather than 0, so 1 hit out of 10 could report MRR 1.0
+    instead of 0.1 -- the metric measured "how well ranked, when found" and
+    silently ignored "how often found at all". Standard MRR divides by the
+    number of queries, misses included.
+
+    Precision@K is now actually computed. The docstring advertised it from the
+    start but the code never did, which made the reported numbers look more
+    complete than they were.
+    """
     scored = [r for r in results if r["hit"] is not None]
     n = len(scored) or 1
+
     hits = sum(1 for r in scored if r["hit"])
-    ranks = [r["rank"] for r in scored if r["rank"]]
-    mrr = (sum(1.0 / r for r in ranks) / len(ranks)) if ranks else 0.0
+    recall = hits / n
+
+    # standard MRR: misses count as 0 in the denominator
+    rr_sum = 0.0
+    for r in scored:
+        if r["hit"] and r["rank"]:
+            rr_sum += 1.0 / r["rank"]
+    mrr = rr_sum / n
+
+    # precision over the cases that had an expectation
+    precisions = []
+    for r in scored:
+        if r["hit"] and r.get("chunks"):
+            precisions.append(1.0 / r["chunks"])
+        elif r["hit"] is not None:
+            precisions.append(0.0)
+    precision = (sum(precisions) / len(precisions)) if precisions else 0.0
+
     stale = sum(1 for r in results if r["stale"])
     tokens = [r["tokens"] for r in results if r["tokens"]]
 
     return {
         "cases": len(results),
         "scored": len(scored),
-        "recall": hits / n,
+        "recall": recall,
+        "precision": precision,
         "mrr": mrr,
         "stale_rate": stale / (len(results) or 1),
         "avg_tokens": (sum(tokens) / len(tokens)) if tokens else 0,
@@ -207,7 +239,8 @@ def main():
     print()
     print("  召回率 Recall@K   %.2f  (%d/%d)"
           % (s["recall"], round(s["recall"] * s["scored"]), s["scored"]))
-    print("  MRR              %.3f" % s["mrr"])
+    print("  精确率 Precision@K %.2f" % s["precision"])
+    print("  MRR              %.3f  (miss 计 0)" % s["mrr"])
     print("  过时值召回率      %.2f  %s"
           % (s["stale_rate"], "OK" if s["stale_rate"] == 0 else "FAIL"))
     print("  平均 token       %.0f" % s["avg_tokens"])

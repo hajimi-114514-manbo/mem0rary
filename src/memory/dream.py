@@ -56,8 +56,34 @@ MODEL = "bonsai"
 
 BASE = r"D:\Tools\bonsai-agent"
 MEM = os.path.join(BASE, "data", "memory")
-DREAM_STATE = os.path.join(MEM, "dream_state.json")
-DREAM_LOG = os.path.join(MEM, "dream_log.md")
+# Dream state lives INSIDE the active scope, not at a fixed root path.
+#
+# A single global cursor meant Session A consolidating 8 events would make Global
+# (with 3 events) compute pending = 3 - 8 and treat all of its events as already
+# processed. The values are read through functions so they follow whatever scope
+# is currently bound.
+def _dream_state_path():
+    return os.path.join(os.path.dirname(m4.STATE_MD), "dream_state.json")
+
+
+def _dream_log_path():
+    return os.path.join(os.path.dirname(m4.STATE_MD), "dream_log.md")
+
+
+# kept for callers that imported the constants directly; resolved on access
+class _LazyPath:
+    def __init__(self, fn):
+        self._fn = fn
+
+    def __str__(self):
+        return self._fn()
+
+    def __fspath__(self):
+        return self._fn()
+
+
+DREAM_STATE = _LazyPath(_dream_state_path)
+DREAM_LOG = _LazyPath(_dream_log_path)
 
 DEFAULT_TRIGGER_EVENTS = 8     # consolidate after this many new turns
 DEFAULT_TRIGGER_HOURS = 6      # or after this much idle time with pending events
@@ -70,6 +96,9 @@ DEFAULT_TRIGGER_HOURS = 6      # or after this much idle time with pending event
 # system deaf to real changes; the fix has to distinguish a stale replay from a
 # legitimate update, and that decision must not be delegated back to the model.
 
+# sentinel: the value could not be pinned to one dimension
+AMBIGUOUS_POS = "~ambiguous"
+
 ACTION_NEW = "new"            # nothing active for this key
 ACTION_CONFIRM = "confirm"    # same value -- agreement, no new row
 ACTION_UPDATE = "update"      # newer and authoritative -- supersede
@@ -78,25 +107,53 @@ ACTION_IGNORE = "ignore"      # older than active -- the genuine replay case
 
 
 def _build_event_seqs(raw_text, decisions):
-    """Map ("dec", value) -> the event sequence number where it appeared.
+    """Map (topic_key, value) -> the ordinal of the event where it appeared.
 
-    Previously this returned the index of the text block, which depended on how
-    the log happened to be split -- not on when anything happened. Events now
-    carry a monotonic seq and an occurred_at, so ordering is a fact.
+    Two corrections over the previous version:
 
-    Keeps the FIRST (lowest) seq: a value restated later must not look newer than
-    it is.
+    1. The key includes the topic_key, not just the value. Two unrelated
+       dimensions can carry the same text ("100万" as a budget and as a
+       valuation); keying on the value alone let one dimension's position be
+       used to judge the other.
+
+    2. Ordering prefers occurred_at when present, falling back to seq. seq is
+       WRITE order, so a back-dated import gets a high seq even though the event
+       happened earlier -- that would let a replayed old fact look newer than a
+       fact recorded yesterday. occurred_at is the only field that means "when
+       this actually happened".
+
+    Keeps the earliest position per key: a value restated later must not look
+    newer than it is.
     """
     events = m4.event_meta(raw_text)
     seqs = {}
     for ev in events:
         body = ev.get("body") or ""
+        # occurred_at sorts lexicographically because it is ISO-8601; when absent
+        # fall back to a synthetic ordering derived from seq
+        pos = ev.get("occurred_at") or ("~%08d" % ev.get("seq", 0))
         for d in decisions:
             v = (d.get("value") or "").strip()
-            if v and v in body:
-                key = ("dec", v)
-                if key not in seqs or ev["seq"] < seqs[key]:
-                    seqs[key] = ev["seq"]
+            if not v or v not in body:
+                continue
+            key = ((d.get("topic_key") or "").strip(), v)
+            if key not in seqs or pos < seqs[key]:
+                seqs[key] = pos
+
+    # A value string can appear in a block that has nothing to do with the
+    # dimension being classified ("100万" as a budget and as a valuation). When
+    # two different keys resolve to the same position, the value alone cannot
+    # tell them apart -- mark both as AMBIGUOUS so classification refuses to
+    # guess rather than letting one dimension borrow the other's timestamp.
+    by_pos = {}
+    for k, pos in seqs.items():
+        by_pos.setdefault(pos, []).append(k)
+    for pos, keys in by_pos.items():
+        values = {k[1] for k in keys}
+        if len(keys) > 1 and len(values) == 1:
+            for k in keys:
+                seqs[k] = AMBIGUOUS_POS
+
     return seqs
 
 
@@ -132,33 +189,53 @@ def _classify_change(key, value, topic, event_seqs, processed, fresh_blocks,
                 "reason": "与现值一致", "current": cur_val}
 
     # --- both values differ: decide by position in the event log
-    sv = event_seqs.get(("dec", value))
-    sc = event_seqs.get(("dec", cur_val))
+    # key is (topic_key, value); fall back to the bare value so a caller that
+    # built a value-only map still works
+    sv = event_seqs.get((key, value)) or event_seqs.get(("dec", value))
+    sc = event_seqs.get((key, cur_val)) or event_seqs.get(("dec", cur_val))
+
+    # an ambiguous position proves nothing about ordering
+    if sv == AMBIGUOUS_POS or sc == AMBIGUOUS_POS:
+        return {"action": ACTION_CONFLICT,
+                "reason": "同一数值出现在多个维度，无法确定次序",
+                "current": cur_val}
 
     if sv is None:
         return {"action": ACTION_CONFLICT,
                 "reason": "新值在事件流中未定位，无法判断新旧",
                 "current": cur_val}
 
-    if sc is None:
-        # the active value never appeared verbatim in the log (written some other
-        # way); the new value is at least anchored, so treat it as newer
-        return {"action": ACTION_UPDATE,
-                "reason": "现值不在事件流中，新值位于事件#%d" % sv,
-                "current": cur_val}
-
-    # A later position is necessary but not sufficient: the incoming claim also
-    # has to be authoritative enough to overwrite an existing one. A model
-    # inference landing later than an explicit user statement is still weaker,
-    # and overwriting on position alone would let a guess erase a fact.
+    # Authority is checked BEFORE the position comparison, so no branch can slip
+    # past it.
+    #
+    # The previous version returned UPDATE directly when `sc is None` (the active
+    # value could not be located in the log -- which happens after a history
+    # migration, a format change, or for values that were only ever written
+    # through the API). That bypassed AUTHORITY_THRESHOLD entirely: a dream
+    # inference of 0.65 could overwrite an explicit_user value of 1.00 simply
+    # because the old value had no anchor.
     new_conf = m4.source_confidence(source_type)
     cur_conf = float(cur.get("confidence") or m4.source_confidence(
         cur.get("source_type", "inferred")))
+    strong_enough = (new_conf >= m4.AUTHORITY_THRESHOLD) or (new_conf >= cur_conf)
+
+    if sc is None:
+        # the active value has no event anchor: position proves nothing, so only
+        # authority can justify the change
+        if strong_enough:
+            return {"action": ACTION_UPDATE,
+                    "reason": "现值不在事件流中，新值位于 %s，来源 %s"
+                              % (sv, source_type),
+                    "current": cur_val}
+        return {"action": ACTION_CONFLICT,
+                "reason": "现值无事件锚点且新值来源较弱(%s %.2f < 现值 %.2f)"
+                          % (source_type, new_conf, cur_conf),
+                "current": cur_val}
 
     if sv > sc:
-        if new_conf >= m4.AUTHORITY_THRESHOLD or new_conf >= cur_conf:
+        if strong_enough:
             return {"action": ACTION_UPDATE,
-                    "reason": "新值(事件#%d)晚于现值(事件#%d)，来源 %s"
+                    "reason": "新值(%s)晚于现值(%s)，来源 %s"
                               % (sv, sc, source_type),
                     "current": cur_val}
         return {"action": ACTION_CONFLICT,
@@ -168,7 +245,7 @@ def _classify_change(key, value, topic, event_seqs, processed, fresh_blocks,
 
     if sv < sc:
         return {"action": ACTION_IGNORE,
-                "reason": "新值(事件#%d)早于现值(事件#%d)，疑似旧事件重放"
+                "reason": "新值(%s)早于现值(%s)，疑似旧事件重放"
                           % (sv, sc),
                 "current": cur_val}
 
@@ -266,10 +343,33 @@ def read_events_since(skip_turns, max_chars=6000, limit_blocks=None):
     fresh = all_blocks[skip_turns:]
     if limit_blocks:
         fresh = fresh[:limit_blocks]
-    text = "\n\n".join(fresh)
-    if len(text) > max_chars:
-        text = text[:max_chars]
-    return text, len(fresh)
+
+    # Only hand over blocks that fit COMPLETELY, and report the number actually
+    # handed over.
+    #
+    # The previous version joined everything then cut the string at max_chars
+    # while still returning len(fresh) -- the count before truncation. If ten
+    # blocks were selected but only the first four fit, the cursor advanced ten
+    # and blocks six through ten were never consolidated by any later run. That
+    # is silent memory loss, and it only shows up once a batch is large enough to
+    # overflow.
+    taken = []
+    used = 0
+    for blk in fresh:
+        cost = len(blk) + (2 if taken else 0)     # the join separator
+        if taken and used + cost > max_chars:
+            break                                  # stop; do NOT cut mid-block
+        if not taken and cost > max_chars:
+            # a single block larger than the budget: take it whole. Truncating it
+            # would hide the tail from consolidation forever, and dropping it
+            # would stall the cursor on the same block forever.
+            taken.append(blk)
+            used = cost
+            break
+        taken.append(blk)
+        used += cost
+
+    return "\n\n".join(taken), len(taken)
 
 
 def call_model(prompt, max_tokens=2400):

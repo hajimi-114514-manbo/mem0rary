@@ -343,15 +343,38 @@ def set_state(task=None, done=None, nxt=None):
 
 
 # ======================================================= L1  decisions/facts
+class MemoryCorruptError(RuntimeError):
+    """A memory file exists but cannot be parsed.
+
+    Raised instead of returning an empty dict, because the caller would treat {}
+    as "no decisions yet" and the next save would overwrite the damaged file --
+    destroying whatever could still have been recovered from it. Atomic writes
+    protect against a half-written file; they cannot protect against reading a
+    broken one as empty and writing that emptiness back.
+    """
+
+
 def load_decisions():
     ensure()
     if not os.path.exists(DECISIONS):
         return {}
     try:
         with open(DECISIONS, "r", encoding="utf-8") as f:
-            return json.load(f)
-    except Exception:
-        return {}
+            data = json.load(f)
+        if not isinstance(data, dict):
+            raise ValueError("top-level JSON is not an object")
+        return data
+    except Exception as e:
+        # quarantine a copy so the data is not lost when the user fixes things
+        try:
+            bak = DECISIONS + ".corrupt"
+            import shutil as _sh
+            _sh.copy2(DECISIONS, bak)
+        except Exception:
+            bak = "(备份失败)"
+        raise MemoryCorruptError(
+            "%s 无法解析：%s。原文件未被修改，副本在 %s"
+            % (os.path.basename(DECISIONS), e, bak))
 
 
 def save_decisions(data):
@@ -549,9 +572,18 @@ def load_facts():
         return {}
     try:
         with open(FACTS, "r", encoding="utf-8") as f:
-            return json.load(f)
-    except Exception:
-        return {}
+            data = json.load(f)
+        if not isinstance(data, dict):
+            raise ValueError("top-level JSON is not an object")
+        return data
+    except Exception as e:
+        try:
+            import shutil as _sh
+            _sh.copy2(FACTS, FACTS + ".corrupt")
+        except Exception:
+            pass
+        raise MemoryCorruptError(
+            "%s 无法解析：%s。原文件未被修改" % (os.path.basename(FACTS), e))
 
 
 def save_facts(data):
@@ -1003,8 +1035,11 @@ def build_chunks(query, max_roots=CHUNK_ROOT_MAX, extra_lines=None):
         text = "[%s] %s" % (root, "; ".join(parts))
         if len(text) > CHUNK_TOTAL_CAP:
             text = text[: CHUNK_TOTAL_CAP - 1] + "…"
+        # carry the summed relevance out so a cross-scope merge can rank by
+        # actual match quality instead of by scope alone
         chunks.append({"root": root, "text": text,
-                       "dims": len(parts), "ids": ids})
+                       "dims": len(parts), "ids": ids,
+                       "score": sum(i["score"] for i in items)})
     return chunks
 
 
@@ -1226,16 +1261,32 @@ def build_scoped_chunks(query, session_id=None, include_global=True,
         except Exception:
             continue
 
-    # merge by root, keeping the highest-scoring version of each root
-    best = {}
+    # Rank by relevance, with the scope bonus as a tie-breaker only.
+    #
+    # Two bugs were here. First, chunks carried no score, so the sort key was the
+    # constant scope bonus -- which meant the result was ordered purely by scope
+    # (Session, Project, Global) and never by how well anything matched. Second,
+    # merging used `root` alone, so a Session chunk with root "user" replaced the
+    # Global chunk with root "user" wholesale: Global dimensions the Session did
+    # not happen to have (timezone, response style) vanished, making a populated
+    # Global look empty.
+    #
+    # Now keyed by (scope, root) so each scope keeps its own chunk, and sorted by
+    # score with a small nudge for scope specificity.
+    dedup = {}
     for ch in collected:
-        root = ch.get("root")
-        prev = best.get(root)
-        if prev is None or (ch.get("scope_bonus", 0) > prev.get("scope_bonus", 0)):
-            best[root] = ch
+        k = (ch.get("scope"), ch.get("root"))
+        prev = dedup.get(k)
+        if prev is None or ch.get("score", 0) > prev.get("score", 0):
+            dedup[k] = ch
 
-    merged = sorted(best.values(),
-                    key=lambda c: -c.get("scope_bonus", 0))[:max_roots]
+    def rank_key(c):
+        bonus = c.get("scope_bonus", 0.0)
+        score = c.get("score", 0.0)
+        # relevance dominates; the bonus only separates near-equal matches
+        return -(score + bonus)
+
+    merged = sorted(dedup.values(), key=rank_key)[:max_roots]
 
     # trim to the token budget, dropping whole chunks from the tail
     budget = tier_budget()
