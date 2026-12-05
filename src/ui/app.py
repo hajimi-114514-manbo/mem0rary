@@ -30,7 +30,9 @@ for sub in ("core", "memory", "tools"):
     if p not in sys.path:
         sys.path.insert(0, p)
 
-import theme                    # noqa: E402
+import theme
+import windowchrome
+import idlemanager                    # noqa: E402
 import icons                    # noqa: E402
 import ocr                      # noqa: E402
 import markdown as md_render    # noqa: E402
@@ -573,24 +575,24 @@ class HarnessWindow(QMainWindow):
         # Activity is inferred rather than observed: every user action that means
         # "someone is here" calls note_activity(). A task in flight also counts,
         # so a long generation is never mistaken for idleness.
-        self._last_activity = time.monotonic()
         self._last_backdrop_paint = 0.0
-        self._outline_active = False
-        self._hidden_for_drag = []
-        self._idle_timer = QTimer(self)
-        self._idle_timer.setInterval(15_000)     # coarse check, not a poll loop
-        self._idle_timer.timeout.connect(self._check_idle)
-        self._idle_timer.start()
-
-        # resize fires continuously during a drag; recomposing the backdrop costs
-        # ~90 ms, so wait for the drag to settle before rebuilding
-        self._wfade_timer = QTimer(self)
-        self._wfade_timer.setInterval(16)
-        self._wfade_timer.timeout.connect(self._step_window_fade)
-        self._wfade_from = 1.0
-        self._wfade_to = 1.0
-        self._wfade_t0 = 0.0
-        self._wfade_ms = 160
+        # idle-unload policy lives in its own object; see idlemanager.py
+        self.idle = idlemanager.IdleManager(
+            self,
+            is_busy=lambda: bool(
+                (self.worker and self.worker.isRunning())
+                or (self.bg and self.bg.isRunning())),
+            on_unload=self.on_unload_model,
+            notify=lambda status, msg: (
+                self.set_status(status), self.chat.add("sys", msg)),
+            seconds=self.IDLE_UNLOAD_SECONDS,
+        )
+        self.idle.start()
+        # drag-time appearance lives in its own object; see windowchrome.py
+        self.chrome = windowchrome.WindowChrome(
+            self, backdrop_getter=lambda: getattr(self, "_backdrop", None))
+        self.chrome.OUTLINE_DRAG = self.OUTLINE_DRAG
+        self.chrome.DRAG_OPACITY = self.DRAG_OPACITY
 
         self._resize_debounce = QTimer(self)
         self._resize_debounce.setSingleShot(True)
@@ -655,47 +657,16 @@ class HarnessWindow(QMainWindow):
     IDLE_UNLOAD_SECONDS = 300
 
     def note_activity(self):
-        """Mark the user as present. Called from every interaction entry point."""
-        self._last_activity = time.monotonic()
+        """Mark the user as present. Called from every interaction entry point.
 
-    def _check_idle(self):
-        """Release the model after a long idle stretch.
-
-        Guards that matter more than the timer itself:
-          * a running task always counts as activity -- unloading mid-generation
-            would kill the answer
-          * the model must actually be resident, otherwise nothing to do
-          * one attempt per idle period: after unloading we keep resetting the
-            timestamp, so it cannot loop
+        Guarded because widget signals can fire during __init__ (the reasoning
+        combo box emits currentTextChanged while the layout is still being built),
+        at which point self.idle does not exist yet. Observed: on_reason_changed
+        fired from load_settings_into_ui and raised AttributeError.
         """
-        limit = int(os.environ.get("BONSAI_IDLE_UNLOAD", self.IDLE_UNLOAD_SECONDS))
-        if limit <= 0:
-            return
-
-        # work in progress is activity
-        if (self.worker and self.worker.isRunning()) or \
-                (self.bg and self.bg.isRunning()):
-            self._last_activity = time.monotonic()
-            return
-
-        idle = time.monotonic() - self._last_activity
-        if idle < limit:
-            return
-
-        snap = model_manager.status_snapshot()
-        resident = [m for m in (snap.get("models") or []) if m.get("running")]
-        if not resident:
-            # nothing to free; push the deadline out so we do not re-check every tick
-            self._last_activity = time.monotonic()
-            return
-
-        names = ", ".join(m.get("name", "?") for m in resident)
-        self.set_status("空闲 %d 分钟，正在卸载 %s" % (limit // 60, names))
-        self.chat.add("sys", "空闲 %d 分钟，已自动卸载模型 %s 以释放显存。"
-                             "下次发消息需要重新加载（约 10-20 秒）。"
-                      % (limit // 60, names))
-        self._last_activity = time.monotonic()   # avoid retriggering immediately
-        self.on_unload_model()
+        idle = getattr(self, "idle", None)
+        if idle is not None:
+            idle.note_activity()
 
     def on_unload_model(self):
         """Unload in the background.
@@ -1865,132 +1836,14 @@ class HarnessWindow(QMainWindow):
             from ctypes import wintypes as _wt
             msg = _wt.MSG.from_address(int(message))
             if msg.message == 0x0231:          # WM_ENTERSIZEMOVE
-                self._begin_outline_drag()
+                self.chrome.begin_drag()
             elif msg.message == 0x0232:        # WM_EXITSIZEMOVE
-                self._end_outline_drag()
+                self.chrome.end_drag()
         except Exception:
             pass
         return super().nativeEvent(etype, message)
 
     # ---- window fade, used for the drag transition -------------------------
-    def _fade_window(self, to_alpha, ms=160):
-        """Animate the whole window's opacity with setWindowOpacity.
-
-        This is the "form fades away" effect the user asked for. It has to be
-        window-level: fading only the backdrop widget left the panels and the
-        transcript fully visible, so nothing appeared to change.
-
-        Requires a layered window (setWindowOpacity sets WS_EX_LAYERED itself,
-        verified: exstyle 0x100 -> 0x80100 and alpha steps 191/128/64/0).
-        The cost is the dark title bar, already accepted.
-        """
-        import time as _t
-        self._wfade_timer.stop()
-        self._wfade_from = float(self.windowOpacity())
-        self._wfade_to = float(to_alpha)
-        self._wfade_t0 = _t.monotonic()
-        self._wfade_ms = max(1, int(ms))
-        self._wfade_timer.start()
-
-    def _step_window_fade(self):
-        import time as _t
-        elapsed = (_t.monotonic() - self._wfade_t0) * 1000.0
-        t = min(1.0, elapsed / self._wfade_ms)
-        eased = 1.0 - pow(1.0 - t, 3)
-        v = self._wfade_from + (self._wfade_to - self._wfade_from) * eased
-        self.setWindowOpacity(max(0.0, min(1.0, v)))
-        if t >= 1.0:
-            self._wfade_timer.stop()
-            self.setWindowOpacity(self._wfade_to)
-
-    def _begin_outline_drag(self):
-        """Switch the window to outline mode for the duration of a drag.
-
-        The window is NOT hidden and NOT resized. Both alternatives were rejected
-        after measuring:
-
-          * hide() -- loses the mouse, the drag loop dies immediately
-          * resize to a small frame -- changes the drop point, and the user ends
-            up hunting for where the window went
-
-        Keeping the geometry and only changing what gets painted gives the Win7
-        look without either problem. Measured cost per move event:
-
-            cropped backdrop   4.2 ms
-            flat fill + outline 0.6 ms
-
-        That is the whole point: during a drag the desktop is not sampled, not
-        blurred and not cropped -- there is nothing expensive to composite.
-        """
-        if not self.OUTLINE_DRAG or self._outline_active:
-            return
-        self._outline_active = True
-
-        # Fade the form almost away -- but not to zero.
-        #
-        # At exactly 0 the window disappears completely and the user is left
-        # hunting for the cursor with no boundary at all. 0.07 keeps a ghost of the
-        # window that still shows where it is, while being light enough that the
-        # desktop reads through it.
-        self._fade_window(self.DRAG_OPACITY, ms=120)
-
-        bd = getattr(self, "_backdrop", None)
-        if bd is not None:
-            # the whole window fades, so the backdrop needs no separate mode
-            bd.set_outline(False, animate=False)
-
-        # No mask, no outline ring.
-        #
-        # setMask was tried and removed: this is a native-framed window, so the
-        # mask ring composites on top of the DWM border and something in the system
-        # shadow, which produced a ~3 px near-opaque black frame (measured alpha
-        # 214) rather than a soft outline. There is no room for a gradient in a
-        # 3 px ring anyway.
-        #
-        # Position feedback comes from the window fade itself: the form dissolves
-        # and the desktop underneath becomes the reference. The pointer is a better
-        # indicator than a rectangle nobody can see behind it.
-        # the panels and the web view would each re-composite per move event
-        cw = self.centralWidget()
-        if cw is not None:
-            for ch in cw.findChildren(QWidget):
-                if ch is not bd and ch.isVisible():
-                    self._hidden_for_drag.append(ch)
-                    ch.hide()
-
-    def _end_outline_drag(self):
-        """Restore the full surface at the position the drag ended."""
-        if not self._outline_active:
-            return
-        self._outline_active = False
-
-        # Order matters: restore CONTENT first, then fade the window in.
-        #
-        # Starting the fade before showing the children made the window brighten
-        # while still empty -- the user saw a blank rectangle fade up and only then
-        # the panels appear. Painting everything back at 0.20 opacity and then
-        # raising the window alpha means the reveal is of the real interface.
-        bd = getattr(self, "_backdrop", None)
-        if bd is not None:
-            # re-crop the same snapshot at the new position; nothing is re-captured
-            bd.set_outline(False)
-            bd.setGeometry(self.centralWidget().rect())
-
-        for ch in self._hidden_for_drag:
-            try:
-                ch.show()
-            except Exception:
-                pass
-        self._hidden_for_drag = []
-
-        # let Qt lay everything out at the low opacity before starting the ramp,
-        # otherwise the first faded frame is still blank
-        self.centralWidget().update()
-        QApplication.processEvents()
-
-        # bring the form back
-        self._fade_window(1.0, ms=200)
-
     def moveEvent(self, e):
         """Repaint the backdrop while the window moves.
 
@@ -2025,7 +1878,7 @@ class HarnessWindow(QMainWindow):
 
     def _on_desktop_change(self):
         """A window moved / appeared / hid / changed focus."""
-        if getattr(self, "_outline_active", False):
+        if self.chrome.dragging:
             return
         if self.worker and self.worker.isRunning():
             return
@@ -2040,7 +1893,7 @@ class HarnessWindow(QMainWindow):
     def _check_cover(self):
         """Re-capture the backdrop when a window covers or uncovers this one."""
         # skip while dragging: the outline is showing, the surface is not
-        if getattr(self, "_outline_active", False):
+        if self.chrome.dragging:
             return
         if self.worker and self.worker.isRunning():
             return
