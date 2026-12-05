@@ -1478,17 +1478,46 @@ class HarnessWindow(QMainWindow):
         self.worker = TaskWorker(task_full, session_id=self.session_id,
                                  cwd=os.getcwd(), max_steps=10,
                                  profile="general")
+        # Bind every content signal to the session this task belongs to.
+        #
+        # Without this, switching sessions mid-task sent the running task's
+        # deltas into whichever ChatView was now on screen: start a task in
+        # session A, open session B, and A's answer appears in B. The worker kept
+        # writing to the shared view because nothing recorded who the output
+        # belonged to.
+        #
+        # Attaching the session id here means the check lives in one place
+        # instead of every handler remembering to guard itself.
+        self._task_session = self.session_id      # who this output belongs to
+        task_session = self.session_id
+
+        def for_this_view(fn):
+            """Run fn only while its session is the one on screen."""
+            def guarded(*args):
+                if self.session_id != task_session:
+                    return        # routed elsewhere; the log still has it
+                return fn(*args)
+            return guarded
+
         self.worker.status.connect(self.set_status)
-        self.worker.reasoning.connect(self.chat.append_thinking)
-        self.worker.reasoning_done.connect(self.chat.end_thinking)
-        self.worker.delta.connect(self.on_delta)
-        self.worker.thought.connect(self.on_thought)
+        # status is global chrome (bottom bar), not session content
+        self.worker.reasoning.connect(for_this_view(self.chat.append_thinking))
+        self.worker.reasoning_done.connect(for_this_view(self.chat.end_thinking))
+        self.worker.delta.connect(for_this_view(self.on_delta))
+        self.worker.thought.connect(for_this_view(self.on_thought))
         self.worker.asked.connect(self.on_worker_ask)
         self.worker.tool_start.connect(
             lambda n, a: self.set_status("调用工具 %s" % n))
-        self.worker.tool_done.connect(lambda n, r: self.chat.add_tool(n, "", r))
+        self.worker.tool_done.connect(
+            for_this_view(lambda n, r: self.chat.add_tool(n, "", r)))
+        # completion always resets chrome, but only paints into its own view
         self.worker.finished_ok.connect(self.on_task_done)
         self.worker.failed.connect(self.on_task_failed)
+        # Terminal state is the single authoritative "the task is over" signal.
+        # Success and failure each had their own callback, but cancellation only
+        # wrote a line to the status bar, so a cancelled task left the input
+        # disabled and the busy flag set.
+        self.worker.state.connect(self.on_task_state)
         self.worker.start()
 
     def on_delta(self, piece):
@@ -1620,14 +1649,30 @@ class HarnessWindow(QMainWindow):
         # The completion signal keeps its real job -- reset the UI, remember the
         # session id, refresh the side panels -- and stays silent about content.
         self.set_status("完成")
-        if self.worker and self.worker.session_id:
-            self.session_id = self.worker.session_id
-        elif not self.session_id:
+        # Do NOT adopt the finished task's session id here.
+        #
+        # This used to set self.session_id = worker.session_id, which meant a
+        # task finishing while the user was looking at another session silently
+        # switched the window back. The task's session is already recorded; the
+        # view should stay where the user put it.
+        if not self.session_id:
             self.session_id = sess_mod.latest_session()
         if self.session_id:
             self.lbl_session.setText(self.session_id[-13:])
         self.refresh_lists()
         self.update_model_view()
+
+    def on_task_state(self, state):
+        """Single exit point for task lifecycle, whatever the outcome."""
+        self.set_busy(False)
+        self._stream_started = False
+        if state == "cancelled":
+            self.set_status("已取消")
+        elif state == "ok":
+            self.set_status("完成")
+        elif state == "failed":
+            self.set_status("失败")
+        self.refresh_lists()
 
     def on_task_failed(self, err):
         self.set_busy(False)

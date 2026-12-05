@@ -41,6 +41,14 @@ class TaskWorker(QThread):
     tool_done = Signal(str, str)   # name, result-preview
     finished_ok = Signal(str)      # final answer
     failed = Signal(str)           # error text
+    # One terminal state per task, always emitted exactly once.
+    #
+    # Before this, success and failure each had a signal but cancellation only
+    # emitted a status string, so the GUI had to infer "did it finish" from prose
+    # in the status bar. Anything watching only finished_ok/failed saw a cancelled
+    # task as still running forever.
+    #   "ok" | "failed" | "cancelled"
+    state = Signal(str)
     # question, options(json list), allow_free_text, request_id
     asked = Signal(str, str, bool, int)
 
@@ -54,6 +62,8 @@ class TaskWorker(QThread):
         self.model_key = model_key
         self.profile = profile
         self._stop = False
+        self._ask_id = None
+        self._state_sent = False
 
         # Blocking Q&A channel.
         #
@@ -66,8 +76,26 @@ class TaskWorker(QThread):
         self._ask_answer = None
         self._ask_lock = threading.Lock()
 
+    def _emit_state(self, value):
+        """Emit the terminal state exactly once per task."""
+        if getattr(self, "_state_sent", False):
+            return
+        self._state_sent = True
+        self.state.emit(value)
+
     def cancel(self):
+        """Request cancellation.
+
+        Sets the flag AND wakes a blocked question. Without the wake-up, a task
+        waiting for the user to answer stayed parked until its timeout even after
+        the user pressed cancel -- the click looked ignored for up to a minute.
+        """
         self._stop = True
+        with self._ask_lock:
+            ev = self._ask_event
+            if ev is not None:
+                self._ask_answer = None      # distinct from a typed answer
+                ev.set()
 
     # --- helpers
     def _call_model(self, messages, model_index, max_tokens=700):
@@ -283,10 +311,18 @@ class TaskWorker(QThread):
             pass
 
     def answer_question(self, request_id, text):
-        """Called from the GUI thread when the user answers (or dismisses)."""
+        """Called from the GUI thread when the user answers (or dismisses).
+
+        request_id was accepted but never checked, so a late answer to question A
+        could satisfy question B: A times out, B is asked, then A's queued
+        callback arrives and its text is handed to B. Verifying the id costs one
+        comparison and removes the whole class of mix-up.
+        """
         with self._ask_lock:
             if self._ask_event is None:
                 return
+            if request_id is not None and request_id != self._ask_id:
+                return          # stale answer for a question already closed
             self._ask_answer = text
             self._ask_event.set()
 
@@ -300,6 +336,7 @@ class TaskWorker(QThread):
         with self._ask_lock:
             self._ask_seq += 1
             rid = self._ask_seq
+            self._ask_id = rid            # what answer_question must match
             self._ask_answer = None
             self._ask_event = threading.Event()
             ev = self._ask_event
@@ -311,6 +348,7 @@ class TaskWorker(QThread):
         with self._ask_lock:
             answer = self._ask_answer
             self._ask_event = None
+            self._ask_id = None
         if not got:
             self.status.emit("提问超时（%d 秒），继续执行" % timeout)
             return None
@@ -347,6 +385,7 @@ class TaskWorker(QThread):
             self._run()
         except Exception:
             self.failed.emit(traceback.format_exc(limit=6))
+            self._emit_state("failed")
         finally:
             # release the session lock taken in _run(); leaving it held would
             # deadlock every later memory operation
@@ -365,6 +404,7 @@ class TaskWorker(QThread):
         base = model_manager.base_url()
         if not base:
             self.failed.emit("没有已加载的模型。先在「模型」页切换一个。")
+            self._emit_state("failed")
             return
 
         sess = sess_mod.Session(self.session_id, cwd=self.cwd)
@@ -454,6 +494,7 @@ class TaskWorker(QThread):
         for step in range(1, self.max_steps + 1):
             if self._stop:
                 self.status.emit("已取消")
+                self._emit_state("cancelled")
                 return
 
             self.status.emit("第 %d 步：等待模型…" % step)
@@ -473,6 +514,7 @@ class TaskWorker(QThread):
             for c in calls:
                 if self._stop:
                     self.status.emit("已取消")
+                    self._emit_state("cancelled")
                     return
 
                 name = c["function"]["name"]
@@ -540,3 +582,4 @@ class TaskWorker(QThread):
         mstore.set_state(task=self.task[:120], done=answer[:120], nxt="wait for next task")
 
         self.finished_ok.emit(answer)
+        self._emit_state("ok")

@@ -69,6 +69,8 @@ class ChatView(QWebEngineView):
     def __init__(self, parent=None):
         super().__init__(parent)
         self._items = []            # list of (role, markdown_text)
+        # work that arrived before the page was ready, replayed on load
+        self._pending_streams = []
         self._live = ""             # in-progress assistant text
         self._thinking = None       # in-progress reasoning text
         self._think_open = False
@@ -94,6 +96,15 @@ class ChatView(QWebEngineView):
     def _on_loaded(self, ok):
         self._ready = bool(ok)
         self._scroll_bottom()
+
+        # Replay anything that arrived while the page was still loading. Without
+        # this, tool output produced before loadFinished was lost for good -- the
+        # text was in _items but never reached the DOM.
+        if self._ready and self._pending_streams:
+            pending, self._pending_streams = self._pending_streams, []
+            for kind, card_id, text, chunk in pending:
+                if kind == "tool":
+                    self._stream_tool_text(card_id, text, chunk)
 
     def _scroll_bottom(self):
         if self._ready:
@@ -224,16 +235,27 @@ class ChatView(QWebEngineView):
         state = {"i": 0, "acc": ""}
 
         def step():
-            if not self._ready or state["i"] >= len(pieces):
+            if state["i"] >= len(pieces):
                 return
-            state["acc"] += pieces[state["i"]]
+            if not self._ready:
+                # The page is not loaded yet. Returning here used to drop the
+                # rest of the text permanently: the card was already in _items,
+                # the chunker had started, and nothing rescheduled it, so a tool
+                # result produced before loadFinished never reached the screen.
+                #
+                # Park the work and replay it once the page is ready instead.
+                self._pending_streams.append(("tool", card_id, text, chunk))
+                return
+            piece_now = pieces[state["i"]]
             state["i"] += 1
+            # append rather than resend: a 30 KB result split into 50 chunks used
+            # to transfer the first 30 KB fifty times over
             js = ("(function(){var c=document.getElementById(%s);"
                   "if(!c){return;}var p=c.querySelector('pre');"
-                  "p.textContent=%s;"
+                  "p.appendChild(document.createTextNode(%s));"
                   "window.scrollTo(0,document.body.scrollHeight);})()"
                   % (json.dumps(card_id),
-                     json.dumps(state["acc"], ensure_ascii=False)))
+                     json.dumps(piece_now, ensure_ascii=False)))
             self.page().runJavaScript(js)
             if state["i"] < len(pieces):
                 # 8 ms is ~half a 60 Hz frame: fast enough that a 3000-char
@@ -263,6 +285,13 @@ class ChatView(QWebEngineView):
         for a full render.
         """
         self._live = ""
+        # Bump the generation so any callback queued for a previous stream
+        # becomes inert. end_stream() clears _live immediately while a
+        # QTimer.singleShot(flush) is still queued; without this check that stale
+        # flush runs against the next stream's DOM.
+        self._gen = getattr(self, "_gen", 0) + 1
+        self._pending_piece = ""
+        self._flush_pending = False
         if self._ready:
             js = (
                 "(function(){"
@@ -289,15 +318,32 @@ class ChatView(QWebEngineView):
             return
         self._flush_pending = True
 
+        # Capture the piece now; a later flush must not read a buffer that has
+        # already been folded into a rendered message.
+        buf = getattr(self, "_pending_piece", "")
+        self._pending_piece = buf + piece
+
+        gen = self._gen
+
         def flush():
+            if gen != self._gen:
+                return          # a newer stream owns the page now
             self._flush_pending = False
+            chunk = getattr(self, "_pending_piece", "")
+            self._pending_piece = ""
+            if not chunk:
+                return
+            # Append only the new text. Sending the whole of _live on every
+            # flush cost O(n) per frame: at 10 000 characters that is the entire
+            # answer re-serialised and re-sent every 30 ms, so the cost grew with
+            # the answer instead of staying flat.
             js = (
                 "(function(){"
                 "var e=document.getElementById('livetext');"
                 "if(!e){return;}"
-                "e.textContent=%s;"
+                "e.appendChild(document.createTextNode(%s));"
                 "window.scrollTo(0,document.body.scrollHeight);"
-                "})()" % json.dumps(self._live, ensure_ascii=False))
+                "})()" % json.dumps(chunk, ensure_ascii=False))
             self.page().runJavaScript(js)
 
         QTimer.singleShot(30, flush)
@@ -312,6 +358,10 @@ class ChatView(QWebEngineView):
         """
         text = self._live
         self._live = ""
+        # invalidate queued flushes so they cannot append into the rendered block
+        self._gen = getattr(self, "_gen", 0) + 1
+        self._pending_piece = ""
+        self._flush_pending = False
         if self._ready:
             # drop the transient DOM node; the full re-render below replaces it
             # with the markdown-rendered version
@@ -330,15 +380,42 @@ class ChatView(QWebEngineView):
         self._rerender()
 
     def append_thinking(self, piece):
+        """Buffer reasoning text and flush on a timer.
+
+        This used to fire one runJavaScript per fragment, each carrying a
+        JSON-serialised slice of the last 1500 characters. Reasoning arrives in
+        dozens of pieces per second, so that produced exactly the bridge backlog
+        the answer path was already batched to avoid -- and re-sent the whole
+        visible window every time.
+
+        Flushing appends only the new text, same as the answer stream.
+        """
+        if not piece:
+            return
         if self._thinking is None:
             self.begin_thinking()
         self._thinking += piece
-        if self._ready:
+        self._thinking_buf = getattr(self, "_thinking_buf", "") + piece
+
+        if getattr(self, "_think_pending", False):
+            return
+        self._think_pending = True
+
+        def flush():
+            self._think_pending = False
+            buf = getattr(self, "_thinking_buf", "")
+            self._thinking_buf = ""
+            if not buf or not self._ready:
+                return
             js = ("(function(){var e=document.querySelector('.thinkbody');"
-                  "if(!e){return;}e.textContent=%s;"
+                  "if(!e){return;}"
+                  "e.appendChild(document.createTextNode(%s));"
                   "window.scrollTo(0,document.body.scrollHeight);})()"
-                  % json.dumps((self._thinking or "")[-1500:], ensure_ascii=False))
+                  % json.dumps(buf, ensure_ascii=False))
             self.page().runJavaScript(js)
+
+        QTimer.singleShot(60, flush)
+
 
     def end_thinking(self):
         self._think_open = False
