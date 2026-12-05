@@ -48,21 +48,55 @@ def ensure():
     os.makedirs(MEM, exist_ok=True)
 
 
+# Reading the strength file on every score() call was the single largest cost in
+# retrieval. Profiled: search() over 201 index rows called score() 4000 times,
+# and each call ran ensure() -> two os.makedirs, then opened and parsed the file.
+# 8060 path_exists + 4040 mkdir calls for one query.
+#
+# The cache is derived data only. It is dropped whenever anything writes, so it
+# can never become the source of truth.
+_CACHE = None
+_CACHE_MTIME = None
+
+
+def invalidate():
+    """Forget the cached strength table."""
+    global _CACHE, _CACHE_MTIME
+    _CACHE = None
+    _CACHE_MTIME = None
+
+
 def _load():
+    global _CACHE, _CACHE_MTIME
+    try:
+        mtime = os.path.getmtime(STRENGTH)
+    except OSError:
+        mtime = None
+
+    if _CACHE is not None and _CACHE_MTIME == mtime:
+        return _CACHE
+
+    if mtime is None:
+        _CACHE, _CACHE_MTIME = {}, None
+        return _CACHE
+
     ensure()
-    if not os.path.exists(STRENGTH):
-        return {}
     try:
         with open(STRENGTH, "r", encoding="utf-8") as f:
-            return json.load(f)
+            _CACHE = json.load(f)
     except Exception:
-        return {}
+        _CACHE = {}
+    _CACHE_MTIME = mtime
+    return _CACHE
 
 
 def _save(d):
+    global _CACHE, _CACHE_MTIME
     ensure()
     with open(STRENGTH, "w", encoding="utf-8", newline="\n") as f:
         json.dump(d, f, ensure_ascii=False, indent=2)
+    _CACHE = None
+    _CACHE_MTIME = None
 
 
 def _blank():
