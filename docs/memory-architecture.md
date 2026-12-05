@@ -1207,7 +1207,151 @@ MRR              0.722
 
 ---
 
-## 十五、如果要改，先看这些
+## 十五、Memory 2.1 — 作用域记忆（2026-12-05）
+
+外部评审确认 D1（Global）与 D2（Project 用 cwd + 注册表）后，按里程碑推进。
+**本文档记录已完成的部分。**
+
+### 2.1.0 MemoryStore 实例化
+
+**问题**：路径是模块级全局变量，靠 `set_session()` 重绑。一份路径、一个活跃
+作用域，全靠 `_SESSION_LOCK` 串行化。再加 Global 和 Project 就是三份可变路径、
+三次交错机会。
+
+**现在**每个作用域是一个对象：
+
+```python
+store = m.get_store("session", "abc")
+store = m.get_store("global")
+
+with store.activate():          # 上下文管理器，异常也释放
+    m.write_decision(...)
+```
+
+`activate()` 是上下文管理器：进入时持锁并重绑，退出时恢复。嵌套安全。
+
+**模块函数保持为兼容层**——60 多个调用点一行没改。
+
+### 2.1.1 Global 存储
+
+```
+data/memory/
+├── global/
+│   ├── decisions.json  facts.json  index.md  state.md
+│   ├── pending_reviews.json
+│   └── events/
+├── sessions/<id>/
+├── key_aliases.json     ← 工具知识，全局
+└── pressure.json        ← 机器状态，全局
+```
+
+**ID 前缀区分作用域**：`G-` global、`P-` project、`D-` session。
+
+**但前缀只是提示，所有权由 `scope_id` 字段决定**。每条记录携带：
+
+```json
+{
+  "scope": "global",
+  "scope_id": "global",
+  "source_type": "explicit_user",
+  "created_at": "2026-12-05T22:30:00"
+}
+```
+
+### 2.1.2 跨作用域检索
+
+```python
+chunks = build_scoped_chunks(query, session_id=sid, include_global=True)
+```
+
+读取顺序 Session → Global，**但顺序不是最终排名**。评审特别提醒：
+
+> Global 是长期默认值，不是不可覆盖的命令。
+> Global「用户偏好简洁回答」，Session「当前要求写 5000 字设计文档」——
+> 应该遵循当前任务。
+
+所以合并时用**小的加权加成**而非乘数：
+
+| 作用域 | 加成 |
+|---|---|
+| session | +2.0 |
+| project | +1.0 |
+| global | +0.5 |
+
+加成而非乘数，是为了让「明显更强的 Global 匹配」仍能浮上来。
+
+Token 预算仍然从尾部丢组块，不因为多了作用域就灌满窗口。
+
+### 接线时发现的两个既有缺陷
+
+**1. `on_dream` 没持锁**
+
+dream 在 BgWorker 里跑 `run_dream()`，读写当前会话记忆，但没拿
+`_SESSION_LOCK`。会和 TaskWorker 竞争，正是这把锁存在的理由。已修。
+
+**2. `_matched_rows` 硬编码 `D-` 前缀**
+
+```python
+m = re.match(r"^\[(D-\d+)\]", line)   # 旧
+m = re.match(r"^\[([DGP]-\d+)\]", line)  # 新
+```
+
+后果：**所有 Global 记录对检索不可见**——查它自己的 topic 都返回 0 组块。
+这个 bug 只有在真正写入 Global 数据后才会暴露，属于「不上线发现不了」的类型。
+
+**3. `event_meta` 混合格式丢数据**
+
+旧实现分两次匹配，先试新格式、匹配到就直接返回。混合文件（同一天既有旧的
+无 `#seq` 事件又有新事件）只会解析出带序号的那部分——实测混合样本返回 1 个
+事件而非 2 个。
+
+改单次扫描，两种头部一次处理：
+
+```python
+header = re.compile(r"^## (\d{2}:\d{2}) (\w+)(?: #(\d+))?\s*$", re.M)
+```
+
+旧事件拿文档顺序作为合成序号，保住历史可排序性。
+
+### 验收
+
+**test_memory_scope.py —— 9/9**
+
+```
+路径隔离 / 写入隔离 / 嵌套恢复 / 异常释放锁
+旧 API 兼容 / 并发隔离 / 原子写 / 事件兼容 / 压力全局
+```
+
+**test_global_memory.py —— 13/13**
+
+```
+Global 目录 / scope 元数据 / 跨会话读取 / 会话隔离
+更新保留历史 / 回滚 / 冲突进 review / 无关不注入
+Token 预算 / 并发写 / 原子写 / 旧 API 兼容 / Global 缺失降级
+```
+
+**基线无退化**
+
+```
+Recall@K   1.00     MRR  0.722
+过时召回    0.00     平均 token  42
+变更分类    6/6
+```
+
+### 尚未做
+
+| 里程碑 | 内容 |
+|---|---|
+| 2.2.x | Project Registry（cwd 识别、手动覆盖、路径边界） |
+| | Project 存储与检索 |
+| | 晋升机制（Session → Global，需人工确认） |
+| | 作用域权限（谁能读、能否被覆盖） |
+
+评审强调的下一步原则：**先把作用域边界做正确，再让记忆跨作用域流动。**
+
+---
+
+## 十六、如果要改，先看这些
 
 ### 改检索维度
 
