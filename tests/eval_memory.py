@@ -42,7 +42,7 @@ def _fresh_mem(root):
     """Point the modules at a scratch directory and reset it."""
     shutil.rmtree(root, ignore_errors=True)
     os.makedirs(root, exist_ok=True)
-    m.MEM = root
+    m.set_root(root)
     m.EVENTS_DIR = os.path.join(root, "events")
     wg.MEM = root
     m.set_session("eval")
@@ -166,7 +166,7 @@ def run_classification():
     os.makedirs(root, exist_ok=True)
 
     old_mem = m.MEM
-    m.MEM = root
+    m.set_root(root)
     m.set_session("cls")
     try:
         # Active value must sit LATE so an earlier extraction is a genuine

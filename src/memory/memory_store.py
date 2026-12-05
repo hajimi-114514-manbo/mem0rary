@@ -55,6 +55,22 @@ _ACTIVE_SESSION = None
 _ACTIVE_SCOPE = "session"     # session | global | project
 
 
+def set_root(path):
+    """Move the whole memory tree and refresh every derived path.
+
+    Setting MEM directly used to be enough only if set_session() happened to be
+    called afterwards -- the derived paths (DECISIONS, INDEX_MD, ...) were
+    computed at import time or on the last set_session(). A test that assigned
+    MEM and then queried saw the PREVIOUS directory's index, which is how a
+    benchmark fixture silently read production data.
+    """
+    global MEM, _ACTIVE_SESSION
+    MEM = path
+    os.makedirs(MEM, exist_ok=True)
+    _ACTIVE_SESSION = None
+    return set_session(None)
+
+
 def session_dir(session_id=None):
     sid = session_id or _ACTIVE_SESSION
     if not sid:
@@ -1356,6 +1372,68 @@ def estimate_tokens(text):
     return cjk + rest // 4
 
 
+# ------------------------------------------------------------ always-on prefs
+#
+# Global preferences are not answers to a question -- they are standing
+# instructions that shape HOW every answer is produced. Retrieving them by
+# keyword relevance is a category error: "回答语言=默认中文" shares no characters
+# with "介绍一下部署方式", so it scores zero and is never injected.
+#
+# The end-to-end test made this visible. Six cases passed while the language
+# preference was never retrieved once: the model answered in Chinese because the
+# prompt was Chinese, not because it read the preference. A pass that does not
+# come from the mechanism under test is worse than a failure -- it advertises
+# coverage that does not exist.
+#
+# So: preferences with the `user.pref.` or `user.` key prefix are always
+# included, subject to their own small token allowance, never dropped for
+# irrelevance.
+PREF_KEY_PREFIXES = ("user.pref.", "user.")
+PREF_TOKEN_BUDGET = 240
+
+
+def always_on_preferences(session_id=None, token_budget=None):
+    """Standing instructions that must be present regardless of the query."""
+    token_budget = token_budget or PREF_TOKEN_BUDGET
+    collected = []
+
+    for scope, sid in (("global", "global"), ("session", session_id)):
+        if not sid:
+            continue
+        store = get_store(scope, sid)
+        if not store.exists():
+            continue
+        try:
+            with store.activate():
+                rows = active_decisions()
+                for did, row in rows:
+                    tkey = (row.get("topic_key") or "").strip()
+                    if not any(tkey.startswith(p) for p in PREF_KEY_PREFIXES):
+                        continue
+                    collected.append({
+                        "id": did,
+                        "scope": scope,
+                        "topic": row.get("topic", ""),
+                        "value": row.get("value", ""),
+                    })
+        except Exception:
+            continue
+
+    if not collected:
+        return [], 0
+
+    lines = []
+    used = 0
+    for p in collected:
+        text = "%s: %s" % (p["topic"], p["value"])
+        cost = estimate_tokens(text)
+        if used + cost > token_budget:
+            break
+        lines.append(text)
+        used += cost
+    return lines, used
+
+
 def build_scoped_chunks(query, session_id=None, include_global=True,
                         include_project=None, max_roots=None):
     """Retrieve from several scopes and merge into one ranked chunk list.
@@ -1452,9 +1530,28 @@ def recall_block(query, max_roots=None, token_budget=None):
     if token_budget is None:
         token_budget = tier_budget()
 
+    prefs, pref_tokens = always_on_preferences(session_id=_ACTIVE_SESSION)
     chunks = recall(query, max_roots=max_roots)
-    if not chunks:
+
+    parts = []
+    if prefs:
+        parts.append("[PREFS]\n" + "\n".join("· " + p for p in prefs))
+    if chunks:
+        parts.append("[MEM]\n" + "\n".join("· " + c for c in chunks))
+    if not parts:
         return ""
+
+    kept = list(chunks)
+    while True:
+        block_parts = []
+        if prefs:
+            block_parts.append("[PREFS]\n" + "\n".join("· " + p for p in prefs))
+        if kept:
+            block_parts.append("[MEM]\n" + "\n".join("· " + c for c in kept))
+        block = "\n\n".join(block_parts)
+        if estimate_tokens(block) <= token_budget or not kept:
+            return block
+        kept.pop()
 
     kept = list(chunks)
     while kept:

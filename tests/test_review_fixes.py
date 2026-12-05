@@ -34,7 +34,7 @@ SCRATCH = os.path.join(ROOT, "data", "_fix_test")
 def _reset():
     shutil.rmtree(SCRATCH, ignore_errors=True)
     os.makedirs(SCRATCH, exist_ok=True)
-    m.MEM = SCRATCH
+    m.set_root(SCRATCH)
     dream.MEM = SCRATCH
 
 

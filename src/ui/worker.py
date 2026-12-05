@@ -413,6 +413,14 @@ class TaskWorker(QThread):
             self.task, session_id=sid, include_global=True,
             max_roots=prof["chunk_roots"])
         snippets = [c["text"] for c in chunks]
+
+        # Standing preferences are injected unconditionally.
+        #
+        # They cannot come from relevance retrieval: "回答语言=默认中文" has no
+        # lexical overlap with a task query, scores zero, and would never be
+        # injected. The end-to-end test exposed this -- six cases passed while
+        # the language preference was never retrieved once.
+        pref_lines, pref_tokens = mstore.always_on_preferences(session_id=sid)
         self._injected_ids = [i for c in chunks for i in c["ids"] if i.startswith("D-")]
 
         system_parts = [
@@ -422,6 +430,8 @@ class TaskWorker(QThread):
             "任务完成时调用 final_answer 提交结论。输出简短，中文。",
             "[STATE] " + state_line,
         ]
+        if pref_lines:
+            system_parts.append("[PREFS]\n" + "\n".join("· " + x for x in pref_lines))
         if snippets:
             system_parts.append("[MEM]\n" + "\n".join("· " + s for s in snippets))
 
