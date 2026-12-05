@@ -407,7 +407,11 @@ class TaskWorker(QThread):
         # may return and how much history to replay, so both depend on it
         prof = profl.resolve(self.profile, mstore.current_tier())
 
-        chunks = mstore.build_chunks(self.task, max_roots=prof["chunk_roots"])
+        # Read Session + Global. Session rows are more specific so they win ties;
+        # a Global preference never outranks a concrete current-task instruction.
+        chunks = mstore.build_scoped_chunks(
+            self.task, session_id=sid, include_global=True,
+            max_roots=prof["chunk_roots"])
         snippets = [c["text"] for c in chunks]
         self._injected_ids = [i for c in chunks for i in c["ids"] if i.startswith("D-")]
 

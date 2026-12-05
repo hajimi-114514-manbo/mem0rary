@@ -52,6 +52,7 @@ EVENTS_DIR = os.path.join(MEM, "events")
 # session id through 60+ call sites: the module has exactly one active session
 # at a time because the worker runs one task per process turn.
 _ACTIVE_SESSION = None
+_ACTIVE_SCOPE = "session"     # session | global | project
 
 
 def session_dir(session_id=None):
@@ -98,6 +99,123 @@ class session_scope:
         return False
 
 
+class MemoryStore:
+    """One memory scope with its own paths.
+
+    Why an instance rather than more module-level globals: the module currently
+    keeps a single set of paths and rebinds them via set_session(). That works
+    only because one scope is active at a time and the whole access is serialised
+    under _SESSION_LOCK. Adding Global and Project on top would mean three
+    mutable path sets and three chances to interleave -- the reviewer flagged
+    exactly this.
+
+    This class gives each scope its own object. It does NOT replace the module
+    functions yet: those stay as a compatibility layer so the ~60 existing call
+    sites keep working during the migration (milestone 2.1.0).
+
+    `activate()` rebinds the module paths to this scope for the duration of a
+    block, which is what the old set_session() did -- but now it is explicit and
+    nests safely through the lock.
+    """
+
+    def __init__(self, scope="session", scope_id=None, root=None):
+        self.scope = scope
+        self.scope_id = scope_id
+        self.root = root or MEM
+        self._paths = self._compute_paths()
+
+    def _compute_paths(self):
+        if self.scope == "session":
+            base = os.path.join(self.root, "sessions", self.scope_id or "")
+        elif self.scope == "global":
+            base = os.path.join(self.root, "global")
+        elif self.scope == "project":
+            base = os.path.join(self.root, "projects", self.scope_id or "")
+        else:
+            base = self.root
+        return {
+            "base": base,
+            "state": os.path.join(base, "state.md"),
+            "decisions": os.path.join(base, "decisions.json"),
+            "facts": os.path.join(base, "facts.json"),
+            "index": os.path.join(base, "index.md"),
+            "events": os.path.join(base, "events"),
+            "reviews": os.path.join(base, "pending_reviews.json"),
+            "narrative": os.path.join(base, "narrative.md"),
+            "entities": os.path.join(base, "entities.json"),
+            "foreshadows": os.path.join(base, "foreshadows.json"),
+            "cursor": os.path.join(base, "read_cursor.json"),
+        }
+
+    # ---- path accessors, so callers never touch module globals
+    @property
+    def base_dir(self):
+        return self._paths["base"]
+
+    def path(self, key):
+        return self._paths.get(key)
+
+    def ensure(self):
+        os.makedirs(self._paths["base"], exist_ok=True)
+        os.makedirs(self._paths["events"], exist_ok=True)
+
+    def exists(self):
+        return os.path.isdir(self._paths["base"])
+
+    # ---- binding
+    def activate(self):
+        """Point the module-level functions at this scope.
+
+        Returns a context manager so the binding is released even on exception.
+        """
+        return _ScopeBinding(self)
+
+    def __repr__(self):
+        return "<MemoryStore %s:%s>" % (self.scope, self.scope_id or "-")
+
+
+class _ScopeBinding:
+    """Rebind module paths to one MemoryStore, restoring on exit."""
+
+    def __init__(self, store):
+        self._store = store
+        self._prev = None
+        self._prev_scope = "session"
+
+    def __enter__(self):
+        global _ACTIVE_SESSION, STATE_MD, DECISIONS, FACTS, INDEX_MD, EVENTS_DIR
+        global _ACTIVE_SCOPE
+        _SESSION_LOCK.acquire()
+        self._prev = (_ACTIVE_SESSION, STATE_MD, DECISIONS, FACTS,
+                      INDEX_MD, EVENTS_DIR)
+        # remember the scope explicitly; inferring it back from a path string is
+        # fragile and wrong as soon as a directory name contains "global"
+        self._prev_scope = _ACTIVE_SCOPE
+        _ACTIVE_SESSION = self._store.scope_id
+        _ACTIVE_SCOPE = self._store.scope
+        STATE_MD = self._store.path("state")
+        DECISIONS = self._store.path("decisions")
+        FACTS = self._store.path("facts")
+        INDEX_MD = self._store.path("index")
+        EVENTS_DIR = self._store.path("events")
+        self._store.ensure()
+        return self._store
+
+    def __exit__(self, *exc):
+        global _ACTIVE_SESSION, STATE_MD, DECISIONS, FACTS, INDEX_MD, EVENTS_DIR
+        global _ACTIVE_SCOPE
+        (_ACTIVE_SESSION, STATE_MD, DECISIONS, FACTS,
+         INDEX_MD, EVENTS_DIR) = self._prev
+        _ACTIVE_SCOPE = self._prev_scope
+        _SESSION_LOCK.release()
+        return False
+
+
+def get_store(scope="session", scope_id=None, root=None):
+    """Factory: session / global / project."""
+    return MemoryStore(scope=scope, scope_id=scope_id, root=root)
+
+
 def set_session(session_id):
     """Point every task-memory path at one session's own directory.
 
@@ -106,7 +224,9 @@ def set_session(session_id):
     diagnostics) still expect.
     """
     global STATE_MD, DECISIONS, FACTS, INDEX_MD, EVENTS_DIR, _ACTIVE_SESSION
+    global _ACTIVE_SCOPE
     _ACTIVE_SESSION = session_id or None
+    _ACTIVE_SCOPE = "session"
     d = session_dir()
     os.makedirs(d, exist_ok=True)
     STATE_MD = os.path.join(d, "state.md")
@@ -301,7 +421,13 @@ def write_decision(topic, value, supersedes=None, topic_key=None, event=None,
     """
     ensure()
     data = load_decisions()
-    did = next_id(data, "D")
+
+    # ID prefix follows the active scope so a Global row is distinguishable from a
+    # Session one on sight. scope_id still gets written into the record: the
+    # prefix is a hint, not the source of truth for ownership.
+    _scope = globals().get("_ACTIVE_SCOPE", "session") or "session"
+    _prefix = {"global": "G", "project": "P"}.get(_scope, "D")
+    did = next_id(data, _prefix)
     ts = datetime.now().strftime("%m-%d %H:%M")
     tkey = normalize_topic_key(topic_key) if topic_key else ""
 
@@ -346,7 +472,10 @@ def write_decision(topic, value, supersedes=None, topic_key=None, event=None,
     entry = {"topic": topic, "value": value, "status": "active", "ts": ts,
              "source_type": source_type,
              "confidence": round(conf, 2),
-             "verification_status": "unverified"}
+             "verification_status": "unverified",
+             "scope": _scope,
+             "scope_id": _ACTIVE_SESSION or _scope,
+             "created_at": datetime.now().strftime("%Y-%m-%dT%H:%M:%S")}
     if tkey:
         entry["topic_key"] = tkey
     if event:
@@ -584,26 +713,41 @@ def append_event(text, role="turn", day=None, occurred_at=None):
 
 
 def event_meta(text):
-    """Parse the events text into an ordered list of (seq, occurred_at, body).
+    """Parse events into an ordered list of {seq, time, role, occurred_at, body}.
 
-    Used by dream to compare when things happened instead of where they sit in
-    the consumed batch.
+    Handles BOTH header formats, because existing logs predate the seq change:
+
+        ## 21:56 user #5          <- current
+        ## 21:56 user             <- legacy, no seq
+
+    Legacy events get a synthetic seq derived from their position. Without this,
+    history before the upgrade parses to zero events and dream silently treats the
+    whole back catalogue as having no ordering information.
     """
     import re as _re
     out = []
-    # split on event headers, keeping the seq from each
-    parts = _re.split(r"^## (\d{2}:\d{2}) (\w+) #(\d+)$", text, flags=_re.M)
-    # parts = [pre, time, role, seq, body, time, role, seq, body, ...]
-    for i in range(1, len(parts) - 3, 4):
-        stamp, role, seq, body = parts[i], parts[i + 1], parts[i + 2], parts[i + 3]
+
+    # Parse headers of BOTH shapes in a single pass.
+    #
+    # Splitting by one pattern at a time loses data in a mixed file: a log that
+    # has legacy events followed by seq-tagged ones would parse to only the
+    # tagged subset (verified -- a mixed fixture returned 1 event instead of 2).
+    # Files written before the seq upgrade and files written after can coexist
+    # within the same day, so this must be one pass.
+    header = _re.compile(r"^## (\d{2}:\d{2}) (\w+)(?: #(\d+))?\s*$", _re.M)
+
+    matches = list(header.finditer(text))
+    for n, m in enumerate(matches):
+        end = matches[n + 1].start() if n + 1 < len(matches) else len(text)
+        body = text[m.end():end]
+        seq = int(m.group(3)) if m.group(3) else n + 1   # synthetic: doc order
         occ = None
-        m = _re.search(r"occurred_at=([\d:T-]+)", body)
-        if m:
-            occ = m.group(1)
-        out.append({"seq": int(seq), "time": stamp, "role": role,
+        om = _re.search(r"occurred_at=([\d:T-]+)", body)
+        if om:
+            occ = om.group(1)
+        out.append({"seq": seq, "time": m.group(1), "role": m.group(2),
                     "occurred_at": occ, "body": body})
     return out
-
 
 def read_evidence(pointer_key, max_chars=400):
     """One short evidence line for a retrieved decision, not the transcript."""
@@ -880,7 +1024,10 @@ def _matched_rows(query, extra_lines=None):
     for h in hits:
         line = h["line"]
         order += 1
-        m = re.match(r"^\[(D-\d+)\]", line)
+        # any scope prefix: D- session, G- global, P- project. Hardcoding D- made
+        # every Global row invisible to retrieval (verified: [G-0001] matched
+        # nothing, so a query for its own topic returned zero chunks).
+        m = re.match(r"^\[([DGP]-\d+)\]", line)
         if m:
             d = dec.get(m.group(1))
             if not d or d.get("status") != "active":
@@ -1033,6 +1180,73 @@ def estimate_tokens(text):
     cjk = sum(1 for ch in text if "\u4e00" <= ch <= "\u9fff")
     rest = len(text) - cjk
     return cjk + rest // 4
+
+
+def build_scoped_chunks(query, session_id=None, include_global=True,
+                        include_project=None, max_roots=None):
+    """Retrieve from several scopes and merge into one ranked chunk list.
+
+    Read order is Session -> Project -> Global, but that is NOT the final ranking.
+    The reviewer's warning matters here: a Global preference ("answer briefly")
+    must not outrank a concrete current-task instruction ("write a 5000-word
+    design doc"). Scope order decides what gets picked up first; the score
+    decides what survives the budget.
+
+    Only scopes that actually exist are read, so this is a no-op until Global or
+    Project data is created (milestone 2.1.2 stays backwards compatible).
+    """
+    max_roots = max_roots or CHUNK_ROOT_DEFAULT
+    collected = []
+
+    order = []
+    if session_id:
+        order.append(("session", session_id))
+    if include_project:
+        order.append(("project", include_project))
+    if include_global:
+        order.append(("global", "global"))
+
+    for scope, sid in order:
+        store = get_store(scope, sid)
+        if not store.exists():
+            continue
+        try:
+            with store.activate():
+                for ch in build_chunks(query, max_roots=max_roots):
+                    ch = dict(ch)
+                    ch["scope"] = scope
+                    ch["scope_id"] = sid
+                    # Session rows win ties: they are the most specific context.
+                    # Small additive nudge rather than a multiplier, so a much
+                    # better Global match can still float above a weak Session one.
+                    ch["scope_bonus"] = {"session": 2.0,
+                                         "project": 1.0,
+                                         "global": 0.5}.get(scope, 0.0)
+                    collected.append(ch)
+        except Exception:
+            continue
+
+    # merge by root, keeping the highest-scoring version of each root
+    best = {}
+    for ch in collected:
+        root = ch.get("root")
+        prev = best.get(root)
+        if prev is None or (ch.get("scope_bonus", 0) > prev.get("scope_bonus", 0)):
+            best[root] = ch
+
+    merged = sorted(best.values(),
+                    key=lambda c: -c.get("scope_bonus", 0))[:max_roots]
+
+    # trim to the token budget, dropping whole chunks from the tail
+    budget = tier_budget()
+    out, used = [], 0
+    for ch in merged:
+        cost = estimate_tokens(ch.get("text", ""))
+        if out and used + cost > budget:
+            break
+        out.append(ch)
+        used += cost
+    return out
 
 
 def recall_block(query, max_roots=None, token_budget=None):

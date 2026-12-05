@@ -836,8 +836,12 @@ class HarnessWindow(QMainWindow):
             import contextlib
             import dream
             buf = io.StringIO()
-            with contextlib.redirect_stdout(buf):
-                code = dream.run_dream(force=False, quiet=False)
+            # dream reads and writes the ACTIVE session's memory. Without the same
+            # lock TaskWorker holds, a dream pass could rebind or half-write while
+            # a task is running -- exactly the race the lock was added for.
+            with mstore._SESSION_LOCK:
+                with contextlib.redirect_stdout(buf):
+                    code = dream.run_dream(force=False, quiet=False)
             return code, buf.getvalue()
 
         self.bg = BgWorker(job, self)
