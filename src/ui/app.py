@@ -488,6 +488,12 @@ class HarnessWindow(QMainWindow):
         # Global preferences need a way in that does not depend on dream guessing
         # them from conversation. Until now data/memory/global/ stayed empty simply
         # because nothing could write to it directly.
+        self.btn_hints = QToolButton()
+        self.btn_hints.setText("线索")
+        self.btn_hints.setToolTip("为记忆添加「用户可能这样问」的说法，改善 paraphrase 召回")
+        self.btn_hints.clicked.connect(self.on_hints)
+        tools_row.addWidget(self.btn_hints)
+
         self.btn_pref = QToolButton()
         self.btn_pref.setText("偏好")
         self.btn_pref.setToolTip("管理跨会话的长期偏好（Global Memory）")
@@ -964,6 +970,152 @@ class HarnessWindow(QMainWindow):
         dlg.exec()
         self.refresh_lists()
         self.set_status("待审队列已更新")
+
+    def on_hints(self):
+        """Add "someone might ask it this way" phrasings to a memory.
+
+        Why the user and not the model: dream already generates hints, and the
+        benchmark measured the result -- 5/5 on phrasings it was told about,
+        0/2 on phrasings it was not. The person who will ask the question knows
+        what they will say; the model can only guess. This input therefore beats
+        generation on exactly the cases generation cannot reach.
+
+        Hints never become facts. They are index entries pointing at a decision;
+        only the decision's own text is ever injected.
+        """
+        import memory_store as mstore
+        import hints as hmod
+
+        sid = self.session_id or sess_mod.latest_session()
+        dlg = QDialog(self)
+        dlg.setWindowTitle("检索线索（这次会话）")
+        dlg.resize(700, 520)
+        lay = QVBoxLayout(dlg)
+        lay.setContentsMargins(16, 14, 16, 14)
+        lay.setSpacing(10)
+
+        tip = QLabel(
+            "线索是「我可能怎么问」的说法。检索时命中线索会带出它指向的记忆。\n"
+            "例：记忆「只部署到内网」，线索「能不能上线到公网」。\n"
+            "线索只用于找到记忆，本身不会出现在回答的依据里。")
+        tip.setObjectName("dim")
+        tip.setWordWrap(True)
+        lay.addWidget(tip)
+
+        # ---- pick the memory
+        pick_row = QHBoxLayout()
+        lab = QLabel("记忆")
+        lab.setObjectName("mute")
+        pick_row.addWidget(lab)
+        cmb = QComboBox()
+        rows = []
+        if sid:
+            store = mstore.get_store("session", sid)
+            if store.exists():
+                with store.activate():
+                    rows = mstore.active_decisions()
+        for did, row in rows:
+            cmb.addItem("%s  %s = %s" % (did, row.get("topic", ""),
+                                         str(row.get("value", ""))[:40]), did)
+        pick_row.addWidget(cmb, 1)
+        lay.addLayout(pick_row)
+
+        # ---- existing hints
+        lst = QListWidget()
+        lst.setMinimumHeight(150)
+
+        def refresh():
+            lst.clear()
+            if not sid:
+                return
+            store = mstore.get_store("session", sid)
+            if not store.exists():
+                return
+            with store.activate():
+                hmod.set_session(sid)
+                allh = hmod.active_all()
+            for hid, x in sorted(allh.items()):
+                src = x.get("source_id", "")
+                item = QListWidgetItem("%s ← %s" % (x.get("text", ""), src))
+                item.setData(Qt.ItemDataRole.UserRole, hid)
+                item.setToolTip("命中 %d 次  by %s"
+                                % (x.get("hit_count", 0),
+                                   x.get("generated_by", "?")))
+                lst.addItem(item)
+
+        refresh()
+        lay.addWidget(lst, 1)
+
+        # ---- add / delete
+        form = QHBoxLayout()
+        ed = QLineEdit()
+        ed.setPlaceholderText("我可能会这样问，例如「能不能上线到公网」")
+        form.addWidget(ed, 1)
+        lay.addLayout(form)
+
+        def add():
+            text = ed.text().strip()
+            did = cmb.currentData()
+            if not text:
+                QMessageBox.information(dlg, "提示", "先写一句问法。")
+                return
+            if not did:
+                QMessageBox.information(dlg, "提示", "这条会话还没有记忆可挂。")
+                return
+            store = mstore.get_store("session", sid)
+            try:
+                with store.activate():
+                    hmod.set_session(sid)
+                    hid = hmod.add(did, text, generated_by="manual",
+                                   confidence=0.9)
+            except Exception as e:
+                QMessageBox.warning(dlg, "写入失败", repr(e))
+                return
+            if not hid:
+                QMessageBox.information(dlg, "提示", "没有写入（内容为空或重复）。")
+                return
+            ed.clear()
+            refresh()
+            self.chat.add("sys", "已添加线索：%s → %s" % (text, did))
+
+        def remove():
+            item = lst.currentItem()
+            if not item:
+                QMessageBox.information(dlg, "提示", "先选一条。")
+                return
+            hid = item.data(Qt.ItemDataRole.UserRole)
+            store = mstore.get_store("session", sid)
+            try:
+                with store.activate():
+                    hmod.set_session(sid)
+                    hmod.set_status(hid, "rejected", "用户在界面删除")
+            except Exception as e:
+                QMessageBox.warning(dlg, "删除失败", repr(e))
+                return
+            refresh()
+            self.chat.add("sys", "已删除线索：%s" % item.text())
+
+        row = QHBoxLayout()
+        b_add = QPushButton("添加")
+        b_add.setObjectName("accent")
+        b_add.clicked.connect(add)
+        b_del = QPushButton("删除")
+        b_del.clicked.connect(remove)
+        b_close = QPushButton("关闭")
+        b_close.clicked.connect(dlg.reject)
+        row.addWidget(b_add)
+        row.addWidget(b_del)
+        row.addStretch(1)
+        row.addWidget(b_close)
+        lay.addLayout(row)
+        ed.returnPressed.connect(add)
+
+        if not rows:
+            ed.setEnabled(False)
+            b_add.setEnabled(False)
+            self.chat.add("sys", "这条会话还没有记忆可以挂线索。先聊点内容再试。")
+
+        dlg.exec()
 
     def on_preferences(self):
         """Manage Global preferences -- the cross-session layer.
