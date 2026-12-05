@@ -490,6 +490,10 @@ def write_decision(topic, value, supersedes=None, topic_key=None, event=None,
                 ev.append(str(evidence)[:80])
                 row["verified_by"] = ev[-5:]
             save_decisions(data)
+            try:
+                rebuild_index()
+            except Exception:
+                pass
         return target, None
 
     entry = {"topic": topic, "value": value, "status": "active", "ts": ts,
@@ -517,6 +521,17 @@ def write_decision(topic, value, supersedes=None, topic_key=None, event=None,
         entry["superseded_confidence"] = data[target].get("confidence")
     data[did] = entry
     save_decisions(data)
+
+    # The index must be updated HERE, not lazily in search().
+    #
+    # search() only rebuilt when index.md was MISSING. After the first row was
+    # indexed the file existed forever, so every decision written afterwards was
+    # invisible to retrieval until something else rebuilt it. Verified: a query
+    # for a topic that had just been written returned zero matches.
+    try:
+        rebuild_index()
+    except Exception:
+        pass
     return did, target
 
 
@@ -565,6 +580,10 @@ def revert_decision(did, reason=""):
     save_decisions(data)
     return restored, None
 
+    try:
+        rebuild_index()
+    except Exception:
+        pass
 
 def load_facts():
     ensure()
@@ -645,6 +664,10 @@ def write_fact(key, value, source=None, source_type="inferred",
 
     data[key] = entry
     save_facts(data)
+    try:
+        rebuild_index()
+    except Exception:
+        pass
     return key
 
 
@@ -805,14 +828,43 @@ def read_evidence(pointer_key, max_chars=400):
 
 # ============================================================== L3  index
 def _tags(text, limit=4):
-    words = re.findall(r"[\u4e00-\u9fff]{2,4}|[A-Za-z][A-Za-z0-9_\-]{1,}", text)
+    """Tokenize for indexing and querying.
+
+    The previous version used `[\u4e00-\u9fff]{2,4}`, which greedily ate runs of
+    Chinese as single tokens: "订单服务" became one tag and could never match an
+    indexed "订单退款流程", because neither contains the other. Chinese has no
+    spaces, so whole-phrase tokens only match identical phrases.
+
+    Now a CJK run is expanded into its 2-character n-grams alongside the whole
+    run. "订单服务" yields 订单, 单服, 服务 -- and 订单 hits 订单退款. Bigrams are
+    the standard cheap answer for CJK without a dictionary: no dependency, no
+    memory cost, and obviously inspectable.
+
+    ASCII and numbers still come through as whole words.
+    """
     out = []
-    for w in words:
-        if w.lower() not in [s.lower() for s in out]:
+    seen = set()
+
+    def push(w):
+        lw = w.lower()
+        if lw and lw not in seen:
+            seen.add(lw)
             out.append(w)
-        if len(out) >= limit:
+
+    # CJK runs: whole run plus every bigram
+    for run in re.findall(r"[\u4e00-\u9fff]+", text):
+        push(run)
+        if len(run) >= 3:
+            for i in range(len(run) - 1):
+                push(run[i:i + 2])
+        if len(out) >= limit * 3:
             break
-    return out
+
+    # ASCII / digits as whole words
+    for w in re.findall(r"[A-Za-z][A-Za-z0-9_\-]{1,}|\d+", text):
+        push(w)
+
+    return out[:limit]
 
 
 def rebuild_index():
@@ -843,6 +895,80 @@ def rebuild_index():
     with open(INDEX_MD, "w", encoding="utf-8", newline="\n") as f:
         f.write("\n".join(lines) + "\n")
     return INDEX_MD
+
+
+# ------------------------------------------------------------------ synonyms
+#
+# Pure substring matching cannot connect "这个项目要花多少钱" with "项目A预算".
+# The benchmark measured it: paraphrase cases scored 0.33 recall while exact
+# matches scored 1.00.
+#
+# A hand-maintained table fixes the common cases at almost zero cost -- no
+# tokenizer, no model, no extra memory. The reviewer's judgement was that BM25
+# should wait until this is measured insufficient, and that is right: a synonym
+# map is inspectable and has no ambiguity about why a match happened.
+#
+# Format: canonical term -> aliases. Either side can appear in the query.
+SYNONYM_PATH = None       # resolved against MEM at call time
+
+
+_DEFAULT_SYNONYMS = {
+    "预算": ["花多少钱", "成本", "费用", "开销", "多少钱"],
+    "负责人": ["谁负责", "由谁", "主管", "归谁"],
+    "交付": ["什么时候上线", "交付日", "截止", "deadline", "上线时间"],
+    "技术栈": ["框架", "用什么写", "用的什么库", "用什么框架", "tech stack"],
+    "估值": ["值多少钱", "估价", "valuation"],
+    "流程": ["怎么走", "怎么办", "手续", "要走什么", "走什么流程", "审批流程"],
+    "时限": ["多久", "多长时间", "期限"],
+    "语言": ["说什么话", "用中文还是英文"],
+    "详细度": ["多详细", "说多细", "长度"],
+    "编辑器": ["IDE", "开发工具"],
+    "注释": ["comment", "code comment"],
+}
+
+
+def _load_synonyms():
+    """Merge the built-in table with an optional user file (data/memory/synonyms.json)."""
+    table = {k: list(v) for k, v in _DEFAULT_SYNONYMS.items()}
+    path = os.path.join(MEM, "synonyms.json")
+    if os.path.exists(path):
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                extra = json.load(f)
+            for k, v in (extra or {}).items():
+                if isinstance(v, list):
+                    table.setdefault(k, [])
+                    table[k].extend(v)
+        except Exception:
+            pass
+    return table
+
+
+def expand_query(query, max_extra=4):
+    """Return the query plus a few canonical terms it implies.
+
+    Expansion is deliberately additive: the original query is always kept, so a
+    synonym can only add candidates, never replace a literal match. That keeps
+    exact matches ranked first and makes a bad synonym entry harmless rather than
+    destructive.
+    """
+    q = (query or "").strip()
+    if not q:
+        return q
+    table = _load_synonyms()
+    extra = []
+    for canonical, aliases in table.items():
+        if canonical in q:
+            continue
+        for a in aliases:
+            if a and a in q:
+                extra.append(canonical)
+                break
+        if len(extra) >= max_extra:
+            break
+    if not extra:
+        return q
+    return q + " " + " ".join(extra[:max_extra])
 
 
 def search(query, top_k=TOP_K):
@@ -1037,9 +1163,14 @@ def build_chunks(query, max_roots=CHUNK_ROOT_MAX, extra_lines=None):
             text = text[: CHUNK_TOTAL_CAP - 1] + "…"
         # carry the summed relevance out so a cross-scope merge can rank by
         # actual match quality instead of by scope alone
+        agg = {"keyword": 0.0, "event_anchor": 0.0}
+        for it in items:
+            for k, v in (it.get("parts") or {}).items():
+                agg[k] = agg.get(k, 0.0) + v
         chunks.append({"root": root, "text": text,
                        "dims": len(parts), "ids": ids,
-                       "score": sum(i["score"] for i in items)})
+                       "score": sum(i["score"] for i in items),
+                       "parts": agg})
     return chunks
 
 
@@ -1055,7 +1186,9 @@ def _matched_rows(query, extra_lines=None):
     rows = []
     order = 0
 
-    hits = search(query, top_k=max(6, TOP_K * 4))
+    # expansion happens here, once, so every caller benefits without having to
+    # remember to expand first
+    hits = search(expand_query(query), top_k=max(6, TOP_K * 4))
     for h in hits:
         line = h["line"]
         order += 1
@@ -1067,13 +1200,19 @@ def _matched_rows(query, extra_lines=None):
             d = dec.get(m.group(1))
             if not d or d.get("status") != "active":
                 continue
+            kw = float(h["score"])
+            ev_bonus = 2.0 * float(h.get("ev", 0))
             rows.append({
                 "id": m.group(1),
                 "topic": d.get("topic", ""),
                 "topic_key": d.get("topic_key", ""),
                 "value": d.get("value", ""),
                 "event": d.get("event", ""),
-                "score": h["score"] + 2 * h.get("ev", 0),
+                "score": kw + ev_bonus,
+                # kept so a surprising ranking can be explained instead of
+                # guessed at. Without this the only way to understand a bad
+                # order was to re-derive it by hand.
+                "parts": {"keyword": kw, "event_anchor": ev_bonus},
                 "order": order,
             })
             continue
