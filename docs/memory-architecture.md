@@ -977,7 +977,134 @@ def _atomic_write_json(path, data):
 
 ---
 
-## 十三、如果要改，先看这些
+## 十三、Memory 2.0 — P1 dream 变更提案（2026-12-05）
+
+### 原来的问题
+
+旧逻辑是 **「提取值与 active 不同 → 跳过」**：
+
+```python
+if cur and not m4._same_value(cur.get("value", ""), value):
+    skipped_d.append(...)
+    continue
+```
+
+它能防住旧事件复活已被覆盖的值，但**对合法变更同样失聪**。用户把预算
+从 60 万改成 80 万，那个 80 万会和「12 月 1 日的旧日志重放」被同样丢弃。
+
+这是评审 Q4 指出的核心缺陷。
+
+### 新设计：五态变更提案
+
+每次提取先分类，再决定动作。分类是**确定性**的——只看来源和值在事件流
+中的位置，不再问模型一次。
+
+| 状态 | 条件 | 动作 |
+|---|---|---|
+| `new` | 该 key 无 active 记录 | 直接写入 |
+| `confirm` | 与现值相同 | 记确认，不新增行 |
+| `update` | 新值在事件流中**位置更晚** | 写入并 supersede 旧值 |
+| `conflict` | 无法定位，或同位置两个不同值 | **进待审队列，不动 active** |
+| `ignore` | 新值位置**更早** | 跳过（这才是真正的重放） |
+
+### 凭什么判断「更晚」
+
+不靠时间戳（事件日志按日期分文件，同一天内无序号），而是**值出现在第几个
+事件块**——这个信息已经在证据里，是事实不是推断。
+
+```python
+def _build_event_seqs(raw_text, decisions):
+    """Map ("dec", value) -> 该值首次出现的事件块序号"""
+    blocks = raw_text.split("\n\n")
+    seqs = {}
+    for idx, blk in enumerate(blocks, start=1):
+        for d in decisions:
+            v = (d.get("value") or "").strip()
+            if v and v in blk:
+                seqs.setdefault(("dec", v), idx)   # 保留首次出现
+    return seqs
+```
+
+判定：
+
+```python
+if cur is None:              new
+elif same_value(cur, value): confirm
+elif sv is None:             conflict    # 新值定位不到，不敢猜
+elif sc is None:             update      # 现值不在流里，新值至少有锚点
+elif sv > sc:                update      # 新值更晚，合法变更
+elif sv < sc:                ignore      # 新值更早，旧事件重放
+else:                        conflict    # 同一位置两个不同值
+```
+
+**为什么保留首次出现**：同一个值可能在事件流里被多次重述，取首次才能反映
+它真正进入系统的时间。
+
+### conflict 的处理
+
+不丢弃、不写入，进 `write_guard` 的待审队列：
+
+```python
+_wg.queue_review(verdict["key"], topic, value,
+                 ["dream 变更提案：%s" % proposal["reason"]])
+```
+
+用户看到的是：
+
+```
+[0] proja.budget = 99万
+     · dream 变更提案：新值在事件流中未定位，无法判断新旧
+```
+
+批准后仍要过 `check()`，驳回则丢弃。
+
+### 验证
+
+六种场景（临时数据）：
+
+```
+无记录        new      无现有记录
+同值          confirm  与现值一致
+新值更晚      update   新值(第5块)晚于现值(第2块)
+新值更早      ignore   新值(第3块)早于现值(第8块)，疑似旧事件重放
+无法定位      conflict 新值在事件流中未定位，无法判断新旧
+同位置冲突    conflict 同一位置出现两个不同值
+```
+
+版本链完整性：
+
+```
+D-0001  superseded  60万  supersedes=-
+D-0002  active      80万  supersedes=D-0001
+```
+
+冲突不污染数据：
+
+```
+分类 conflict → 入待审 1 条，active 仍是 60万 ✅
+```
+
+### 日志格式
+
+```
+## 2026-12-05 21:20  整理 12 轮
+- 决策 D-0021: 项目A预算 = 80万 (覆盖 D-0007)
+- 确认 projb.owner = 李四（与现值一致）
+- 待审 proja.budget = 99万（现值 60万，新值在事件流中未定位）
+- 跳过 proja.budget = 50万（现值 60万，新值(第3块)早于现值(第8块)）
+```
+
+### 仍未做
+
+| 项 | 评审建议 |
+|---|---|
+| `source_type` / `confidence` | 现在是按位置判断，没有来源权重。用户明确拍板 vs 讨论提及，应有不同权威度 |
+| `occurred_at` / `recorded_at` | 事件应有独立的发生时间与记录时间，才能处理迟到事件 |
+| 关系边 | `depends_on` / `contradicts` / `derived_from`，用于核心决策变更时检查下游 |
+
+---
+
+## 十四、如果要改，先看这些
 
 ### 改检索维度
 

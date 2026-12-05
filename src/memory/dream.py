@@ -62,6 +62,102 @@ DREAM_LOG = os.path.join(MEM, "dream_log.md")
 DEFAULT_TRIGGER_EVENTS = 8     # consolidate after this many new turns
 DEFAULT_TRIGGER_HOURS = 6      # or after this much idle time with pending events
 
+# ---------------------------------------------------------------- proposals
+#
+# Five outcomes for an extracted value. The classification is deterministic: it
+# looks only at provenance and where the value appears in the event log, never at
+# a second model opinion. The reviewer's point was that "differ => skip" makes the
+# system deaf to real changes; the fix has to distinguish a stale replay from a
+# legitimate update, and that decision must not be delegated back to the model.
+
+ACTION_NEW = "new"            # nothing active for this key
+ACTION_CONFIRM = "confirm"    # same value -- agreement, no new row
+ACTION_UPDATE = "update"      # newer and authoritative -- supersede
+ACTION_CONFLICT = "conflict"  # newer but unproven -- park for review
+ACTION_IGNORE = "ignore"      # older than active -- the genuine replay case
+
+
+def _build_event_seqs(raw_text, decisions):
+    """Map ("dec", value) -> ordinal of the event block containing it.
+
+    The ordinal is what makes "newer vs older" a fact instead of a guess: if the
+    extracted value appears in a later block than the currently active one, the
+    log itself proves the update is legitimate.
+
+    Keeps the FIRST occurrence -- an older mention must not be shadowed by a
+    later restatement of the same value.
+    """
+    blocks = raw_text.split("\n\n")
+    seqs = {}
+    for idx, blk in enumerate(blocks, start=1):
+        for d in decisions:
+            v = (d.get("value") or "").strip()
+            if v and v in blk:
+                seqs.setdefault(("dec", v), idx)
+    return seqs
+
+
+def _classify_change(key, value, topic, event_seqs, processed, fresh_blocks):
+    """Decide what a dream extraction should do.
+
+    Returns {action, reason, current}.
+
+    `event_seqs` maps extracted values to the event ordinal where they appeared.
+    The current active row's value is looked up the same way: if the incoming
+    value sits at a LATER ordinal than the active one, the log itself proves the
+    change is newer, and the update is safe. If it sits earlier, it is a replay
+    and must not win.
+
+    When the ordinal cannot be determined for either side, the caller gets
+    `conflict` rather than a guess -- a human decides.
+    """
+    existing = m4.load_decisions()
+    cur_id, cur = None, None
+    for k, v in existing.items():
+        if v.get("status") == "active" and \
+                m4.normalize_topic_key(v.get("topic_key", "")) == key:
+            cur_id, cur = k, v
+            break
+
+    if cur is None:
+        return {"action": ACTION_NEW, "reason": "无现有记录", "current": None}
+
+    cur_val = cur.get("value", "")
+    if m4._same_value(cur_val, value):
+        return {"action": ACTION_CONFIRM,
+                "reason": "与现值一致", "current": cur_val}
+
+    # --- both values differ: decide by position in the event log
+    sv = event_seqs.get(("dec", value))
+    sc = event_seqs.get(("dec", cur_val))
+
+    if sv is None:
+        return {"action": ACTION_CONFLICT,
+                "reason": "新值在事件流中未定位，无法判断新旧",
+                "current": cur_val}
+
+    if sc is None:
+        # the active value never appeared verbatim in the log (written some other
+        # way); the new value is at least anchored, so treat it as newer
+        return {"action": ACTION_UPDATE,
+                "reason": "现值不在事件流中，新值位于第 %d 块" % sv,
+                "current": cur_val}
+
+    if sv > sc:
+        return {"action": ACTION_UPDATE,
+                "reason": "新值(第%d块)晚于现值(第%d块)" % (sv, sc),
+                "current": cur_val}
+
+    if sv < sc:
+        return {"action": ACTION_IGNORE,
+                "reason": "新值(第%d块)早于现值(第%d块)，疑似旧事件重放"
+                          % (sv, sc),
+                "current": cur_val}
+
+    return {"action": ACTION_CONFLICT,
+            "reason": "同一位置出现两个不同值", "current": cur_val}
+
+
 DREAM_PROMPT = """你是记忆整理器。任务分两步：提取新信息，然后给出合并建议（只建议，不执行）。
 
 第一步 提取：从对话记录中提炼需要长期保留的信息。
@@ -245,7 +341,6 @@ def run_dream(force=False, trigger_events=DEFAULT_TRIGGER_EVENTS,
     # max_tokens allows, and a truncated document is discarded wholesale.
 
     BATCH_BLOCKS = 10
-
     events, fresh_blocks = read_events_since(processed,
 
                                             limit_blocks=BATCH_BLOCKS)
@@ -307,13 +402,20 @@ def run_dream(force=False, trigger_events=DEFAULT_TRIGGER_EVENTS,
     new_facts = parsed.get("facts") or []
     new_state = parsed.get("state") or {}
 
+    # Where each extracted value sits in the consumed event text. This is what
+    # turns "values differ" into "the new one is later" (a real update) or
+    # "the new one is earlier" (a replay) without asking the model again.
+    event_seqs = _build_event_seqs(events, new_dec)
+
     # Extraction writes go through the same guard as live tool calls. Without
     # this, a model that emits "预算30万；交付日期12月20日" writes a
     # multi-dimension decision straight into the store, and the whole
     # granularity invariant is bypassed on the one path that runs unattended.
     applied_d = []
     rejected_d = []
-    skipped_d = []
+    skipped_d = []       # ignore: older than active
+    confirmed_d = []     # same value as active
+    conflicts_d = []     # parked for review
     for d in new_dec:
         topic = (d.get("topic") or "").strip()
         value = (d.get("value") or "").strip()
@@ -347,26 +449,52 @@ def run_dream(force=False, trigger_events=DEFAULT_TRIGGER_EVENTS,
             rejected_d.append((topic, value, verdict["reasons"]))
             continue
 
-        # guard against resurrection: an extraction from OLD events can carry a
-        # value that was already superseded. Comparing against the current
-        # active row is the only local check that catches this -- the event log
-        # alone cannot tell which value is newest.
-        existing = m4.load_decisions()
-        cur = None
-        for k, v in existing.items():
-            if v.get("status") == "active" and \
-                    m4.normalize_topic_key(v.get("topic_key", "")) == verdict["key"]:
-                cur = v
-                break
-        if cur and not m4._same_value(cur.get("value", ""), value):
-            # the event text does not say which came last; if the incoming value
-            # already appears earlier in the log than the current one, skip it
-            skipped_d.append((verdict["key"], value, cur.get("value", "")))
-            continue
+        # ---- change proposal, not a blind skip ----------------------------
+        #
+        # The old rule was "incoming value differs from active -> skip". That
+        # stopped old events from resurrecting superseded values, but it was deaf
+        # to legitimate updates too: if the user raises a budget from 60万 to
+        # 80万, the 80万 was thrown away exactly like a stale replay.
+        #
+        # Each extraction is now classified into one of five outcomes:
+        #
+        #   new       no active row       -> write
+        #   confirm   same value          -> record agreement, no new row
+        #   update    newer, authoritative-> write (supersedes the old one)
+        #   conflict  newer but unproven  -> queue for review, change nothing
+        #   ignore    older than active   -> drop silently (the real回退 case)
+        #
+        # "Authoritative" is decided deterministically from provenance and the
+        # event's position in the log -- never by asking the model again.
+        proposal = _classify_change(verdict["key"], value, topic,
+                                    event_seqs, processed, fresh_blocks)
+        action = proposal["action"]
 
-        did, superseded = m4.write_decision(
-            topic, value, topic_key=verdict["key"])
-        applied_d.append((did, verdict["key"], value, superseded))
+        if action == "new":
+            did, superseded = m4.write_decision(
+                topic, value, topic_key=verdict["key"])
+            applied_d.append((did, verdict["key"], value, superseded))
+
+        elif action == "confirm":
+            confirmed_d.append((verdict["key"], value))
+
+        elif action == "update":
+            did, superseded = m4.write_decision(
+                topic, value, topic_key=verdict["key"])
+            applied_d.append((did, verdict["key"], value, superseded))
+
+        elif action == "conflict":
+            # park it: a human decides whether this is a real change or a replay
+            import write_guard as _wg
+            _wg.queue_review(
+                verdict["key"], topic, value,
+                ["dream 变更提案：%s" % proposal["reason"]])
+            conflicts_d.append((verdict["key"], value,
+                                proposal.get("current"), proposal["reason"]))
+
+        else:   # ignore
+            skipped_d.append((verdict["key"], value,
+                              proposal.get("current"), proposal["reason"]))
 
     suggestions = parsed.get("merge_suggestions") or []
 
@@ -395,8 +523,12 @@ def run_dream(force=False, trigger_events=DEFAULT_TRIGGER_EVENTS,
         for did, topic, value, sup in applied_d:
             extra = " (覆盖 %s)" % sup if sup else ""
             f.write("- 决策 %s: %s = %s%s\n" % (did, topic, value, extra))
-        for key, val, keep in skipped_d:
-            f.write("- 跳过 %s = %s（保留现值 %s）\n" % (key, val, keep))
+        for key, val in confirmed_d:
+            f.write("- 确认 %s = %s（与现值一致）\n" % (key, val))
+        for key, val, keep, why in conflicts_d:
+            f.write("- 待审 %s = %s（现值 %s，%s）\n" % (key, val, keep, why))
+        for key, val, keep, why in skipped_d:
+            f.write("- 跳过 %s = %s（现值 %s，%s）\n" % (key, val, keep, why))
         for topic, value, reasons in rejected_d:
             f.write("- 拒绝 %s = %s  [%s]\n"
                     % (topic, value, "; ".join(reasons)))

@@ -271,7 +271,7 @@ class HarnessWindow(QMainWindow):
     # Must be >= GlassBackdrop.OUTLINE_RING, otherwise the shadow ring is
     # clipped away and only a hard 1px line remains.
     # opacity the window settles at while being dragged
-    DRAG_OPACITY = 0.20
+    DRAG_OPACITY = 0.30
 
     # Not applied. Window-level alpha (LWA_ALPHA) requires a layered window, and
     # a layered window cannot have a dark title bar on a light system theme.
@@ -1305,11 +1305,16 @@ class HarnessWindow(QMainWindow):
         # in the session log unseen
         self.set_busy(False)
         self._stream_started = False
-        if answer:
-            try:
-                self.chat.add("ok", answer)
-            except Exception:
-                pass
+
+        # Do NOT render the answer here.
+        #
+        # on_thought() already added it as the assistant message, so painting it
+        # again under a "完成" label showed the same text twice. That is what the
+        # duplicate block in the screenshot was: one handler for the streamed
+        # reply, another for the completion signal, both carrying the same string.
+        #
+        # The completion signal keeps its real job -- reset the UI, remember the
+        # session id, refresh the side panels -- and stays silent about content.
         self.set_status("完成")
         if self.worker and self.worker.session_id:
             self.session_id = self.worker.session_id
