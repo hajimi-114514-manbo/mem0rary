@@ -8,9 +8,24 @@
 
 ## 一、一句话概括
 
-四层磁盘存储 + 一次检索召回 + 三层强度加权，**服务一个 8192 token 的窗口（按 6K 规划）**。
+四层磁盘存储 + 双作用域 + 一次检索召回 + 三层强度加权，
+**服务一个 8192 token 的窗口（按 6K 规划）**。
 
-窗口小不是缺陷而是约束：正因为装不下历史，才必须把记忆外置到硬盘，每次只取回 3 个组块。
+窗口小不是缺陷而是约束：正因为装不下历史，才必须把记忆外置到硬盘，
+每次只取回 3 个组块。
+
+现在的完整链路是：
+
+```
+写入  类型判定 → 来源记账 → 写入防护 → 原子落盘 → 重建索引
+检索  同义词扩展 → 2-gram 分词 → 关键词+事件锚点 → 线索回溯
+      → 组块化 → 跨作用域合并 → 常驻偏好 → 预算裁剪
+整理  dream 五态变更提案 → 冲突进待审 → 生成检索线索
+验证  51 条 benchmark（dev/holdout）+ 13 条不变量 + 7 条端到端
+```
+
+**这份文档记录的不只是设计，还有被推翻的那部分。** 看第十一节和第二节的
+「设计依据」——有些最初的判断活不到今天。
 
 ---
 
@@ -113,16 +128,81 @@ Bonsai 的 thinking 和正文**共用输出额度**。8K 下如果按 4K 时代�
 
 **检索注入是唯一有弹性的部分**。系统提示词和状态卡是硬的，砍了会坏；检索可以只给 3 个组块。
 
-### 认知科学依据
+### 设计依据：哪些成立，哪些被实测推翻
 
-三篇材料决定了几项关键选择：
+最初的四条类比来自认知科学材料。半年后回看，**两条站住了，两条是错的**。
+把结论和证伪过程一起记下来，比只留结论有用。
 
-| 来源 | 结论 | 落到代码哪 |
+| 依据 | 现在怎么看 | 落到代码哪 |
 |---|---|---|
-| 《人类的上下文有多少》 | 人脑同时只处理 **3-5 个组块**，不做原文存储，靠在线摘要 | `CHUNK_ROOT_MAX = 5` / `CHUNK_ROOT_DEFAULT = 3`；证据只报计数不贴原文 |
-| 《记忆强化三层》 | 强化分检索路径 / 表征 / 系统巩固三层，权重只是最表层且**中性** | `strength.py` 三层分开建模 |
-| 《人类记忆是否索引》 | 索引只解释可检索性，不解释存储与变形 | events 作 WAL 保证据源 |
-| 《日期索引 vs 事件索引》 | 人脑**用事件找时间**，用日期查表会扑空 | `event` 锚点 + 双倍加权 |
+| 人脑同时只处理 3-5 个组块 | ✅ **成立且有用** | `CHUNK_ROOT_DEFAULT = 3` / `CHUNK_ROOT_MAX = 5` |
+| 人脑用事件找时间，不用日期 | ✅ **成立且有用** | `event` 锚点 + 双倍加权 |
+| 强化分三层，权重只是最表层且中性 | ⚠️ **概念对，实现空转** | 见下方「三层强度」 |
+| 索引只解释可检索性，不解释存储变形 | ❌ **这条误导了我** | 见下方「索引不只是索引」 |
+
+#### 组块数：唯一从头站住的
+
+这条在 benchmark 上验证过：组块数从 3 提到 5 时 Recall 上升、Precision 下降，
+说明 3 确实是当前数据量下的合理平衡点。不是隐喻，是可测量的。
+
+`CHUNK_TOTAL_CAP = 480` 字符也是这个约束的延伸——一个组块要塞进"一两眼能扫完"
+的内容量。
+
+#### 事件锚点：也站住了
+
+`search()` 里 `event` 命中权重是 2 倍，来源是一条实测：查「退款联调」能命中，
+查「12 月 4 日」返回一堆无关记录。日期是事后推导的属性，事件才是人记的东西。
+
+后来加了 `occurred_at` 之后这条依然成立，两者互补：事件负责**找到**，
+时间负责**排序**。
+
+#### 三层强度：概念成立，但只有一层有数据
+
+`strength.py` 里确实分了检索路径 / 表征 / 巩固三层，但**只有第一层有真实信号**：
+
+```
+L1 检索路径（hit_count + 衰减）  ← 有数据
+L2 表征（cues / verified）        ← 字段存在，没有可靠来源
+L3 巩固（promote_candidates）     ← 接了 dream，只做排序
+```
+
+`reinforce()` 至今没有调用点——没有可靠的「这条是否被实际采用」的信号。
+两份外部评审都指出这是「为未验证的假设预留 schema」。
+
+**结论：保留字段但不参与打分**，等出现可观测信号再接。删字段会丢历史数据，
+留着不参与计算没有成本。
+
+#### 索引那条：错得最彻底
+
+原话是「索引只解释可检索性，不解释存储与变形」。听起来很对，但它让我把索引
+当成了纯派生数据，于是：
+
+```python
+def search(query):
+    if not os.path.exists(INDEX_MD):
+        rebuild_index()      # 只在文件不存在时建
+```
+
+第一次写入后索引文件就存在了，**之后写的所有决策永远检索不到**。这个 bug
+活了很久，因为「索引是派生的，随时能重建」这个想法让我没去检查它是否新鲜。
+
+现实是：**索引就是检索能力的全部**。它过期一分钟，系统就聋一分钟。
+
+同类错误后来又犯了两次（线索写入不重建索引、跨作用域合并用错键）。
+累计三次之后才建立了不变量测试——见第十九节。
+
+#### 后来的依据：不再是类比，而是实测
+
+现在的设计决策主要来自三条：
+
+| 来源 | 影响 |
+|---|---|
+| 51 条 benchmark（dev/holdout 分离） | 检索参数、同义词表、2-gram 分词 |
+| 13 条系统不变量 + 反向注入验证 | 并发、原子写、索引一致性 |
+| 端到端测试（7 条，含反证用例） | 常驻偏好必须无条件注入 |
+
+**认知科学给了起点，但没给答案。** 上面每一条最终都是靠测量定下来的，
+不是靠隐喻。这也是为什么 `tests/` 下的东西比最初的设计文档更有价值。
 
 ---
 
@@ -378,12 +458,12 @@ score = (关键词命中数 + 2 × 事件命中数) × 强度权重
 CHUNK_ROOT_MAX     = 5   # 绝对上限（人脑 3-5 组块）
 CHUNK_ROOT_DEFAULT = 3   # 常规轮次
 CHUNK_VALUE_CAP    = 80  # 单维度截断（6K 下从 60 提到 80）
-CHUNK_TOTAL_CAP    = 320 # 单组块上限不变，避免组块膨胀
+CHUNK_TOTAL_CAP    = 480  # 2026-12-06 从 320 提到 480（组块要带完整 topic）
 ```
 
 ### 运行时 token 预算守卫
 
-字符上限（`CHUNK_TOTAL_CAP=320`）只是 token 的粗略代理——中文约 1.5-2 字符/token，英文约 4 字符/token。所以 `recall_block()` 出口有一道硬校验：
+字符上限（`CHUNK_TOTAL_CAP=480`）只是 token 的粗略代理——中文约 1.5-2 字符/token，英文约 4 字符/token。所以 `recall_block()` 出口有一道硬校验：
 
 ```python
 MEM_TOKEN_BUDGET = 1200
@@ -772,26 +852,48 @@ split_blocks(text, chars=1500)
 
 ## 九、调用点
 
-三个地方组装系统提示词，都用组块化接口：
+三处组装系统提示词，**但只有 GUI 那条走完了全部机制**：
 
-| 文件 | 场景 |
-|---|---|
-| `src/ui/worker.py` | GUI 里发任务 |
-| `src/harness.py` | CLI 模式 |
-| `src/control_api.py` | HTTP `/task` 端点 |
+| 文件 | 场景 | 用的接口 |
+|---|---|---|
+| `src/ui/worker.py` | GUI 发任务 | `build_scoped_chunks` + `always_on_preferences` |
+| `src/harness.py` | CLI 模式 | `build_chunks`（单作用域） |
+| `src/control_api.py` | HTTP `/task` | `build_chunks`（单作用域） |
 
-三处代码一致：
+GUI 那条是完整的：
 
 ```python
-chunks = mstore.build_chunks(task)
-snippets = [c["text"] for c in chunks]
+# 跨作用域 + 会话归属 + 常驻偏好
+chunks = mstore.build_scoped_chunks(task, session_id=sid,
+                                    include_global=True,
+                                    max_roots=prof["chunk_roots"])
+pref_lines, _ = mstore.always_on_preferences(session_id=sid)
 
-parts = [SYSTEM_PROMPT, "[STATE] " + state_line]
+system_parts = [SYSTEM_PROMPT, "[STATE] " + state_line]
+if pref_lines:
+    system_parts.append("[PREFS]\n" + "\n".join("· " + x for x in pref_lines))
 if snippets:
-    parts.append("[MEM]\n" + "\n".join("· " + s for s in snippets))
+    system_parts.append("[MEM]\n" + "\n".join("· " + s for s in snippets))
 ```
 
-`control_api.py` 的 `GET /memory/search` 端点仍用旧的 `search()` + `resolve()`，因为它要返回原始片段供调试。
+另外两条仍停在 Memory 2.1 之前：
+
+```python
+chunks = mstore.build_chunks(task)       # 只读当前会话，不读 Global
+snippets = [c["text"] for c in chunks]
+```
+
+**这是遗留的不一致，不是设计。** 后果：
+
+- CLI 和 HTTP 入口读不到 Global 偏好
+- 也拿不到常驻 `[PREFS]` 注入（语言、详细度对它们无效）
+- 跨会话共享的记忆只在 GUI 里生效
+
+一直没修是因为这两个入口平时不用，而 `build_chunks` 本身没坏——
+只是少了新能力。补的时候照 worker.py 的写法改即可，接口都是现成的。
+
+`control_api.py` 的 `GET /memory/search` 端点仍用旧的 `search()` + `resolve()`，
+因为它要返回原始片段供调试。
 
 ---
 
@@ -811,13 +913,36 @@ if snippets:
 | `rebuild_index()` | L3 重建 |
 | `search(query, top_k)` | 关键词检索（返回索引行） |
 | `resolve(line)` | 索引行 → 片段（证据只报计数） |
-| `build_chunks(query, max_roots)` | **组块化召回（推荐）** |
+| `build_chunks(query, max_roots)` | 单作用域组块召回 |
+| `build_scoped_chunks(query, session_id, include_global)` | **跨作用域组块召回（推荐）** |
+| `always_on_preferences(session_id)` | 常驻偏好块（不参与相关性） |
 | `recall_block(query, token_budget)` | 直接返回 `[MEM]` 块（带预算守卫） |
 | `estimate_tokens(text)` | 混合中英文的 token 估算 |
-| `reinforce(ids, cues)` | 记录成功召回（需显式调用） |
+| `reinforce(ids, cues)` | 记录成功召回（**当前 0 调用点**） |
 | `verification_bonus(did)` | L2 验证计数 |
 | `promotion_candidates()` | L3 提升候选 |
 | `active_decisions()` | 所有 active 条目 |
+
+作用域相关（Memory 2.1 起）：
+
+| 函数 | 用途 |
+|---|---|
+| `get_store(scope, scope_id)` | 取得一个 `MemoryStore`（session / global / project） |
+| `store.activate()` | 上下文管理器，把模块级路径绑到该作用域 |
+| `session_scope(sid)` | 同上，快捷形式 |
+| `set_root(path)` | 换记忆根目录并重算全部派生路径 |
+| `set_session(sid)` | 兼容层，等价于 session 作用域的绑定 |
+
+类型与来源（Memory 2.0 起）：
+
+| 常量 / 函数 | 用途 |
+|---|---|
+| `infer_type(topic_key, topic, value)` | 推断 `memory_type` |
+| `MEMORY_TYPES` | `preference` / `constraint` / `fact` / `note` |
+| `ALWAYS_ON_TYPES` | 目前只有 `preference` |
+| `SOURCE_WEIGHTS` | 5 种来源的可信度 |
+| `AUTHORITY_THRESHOLD = 0.85` | 低于它的来源不能单独覆盖 |
+| `MemoryCorruptError` | 文件损坏时抛出，不静默返回空 |
 
 ### `strength`
 
@@ -849,16 +974,34 @@ if snippets:
 
 ## 十一、已知限制
 
+按「现在还成不成立」分类，因为有几条已经被实测推翻。
+
+### 仍然成立
+
 | 项 | 状态 |
 |---|---|
-| `reinforce()` 无调用点 | 缺可靠的「是否用到」信号，故意留空 |
-| 检索靠关键词，无向量 | 小窗口下 embedding 的收益不抵延迟和复杂度 |
-| 索引全量重建 | 条目上千后会变慢，届时需增量更新 |
-| 合并建议要人工确认 | 观察够再开自动 |
-| key 归并只记日志，不进 review | `squash()` 理论上可能合并语义无关的 key（`ab.c` 与 `a.bc` 都变 `abc`），但概率极低；先进日志观察 |
-| 衰减 14 天半衰期统一 | 长期项目可能偏短，但无数据前不改；未来可按决策类型区分 |
-| `_root_of()` 粒度偏粗 | `order.service.refund` 的 root 是 `order`，可能合并过多维度。4K 下粗一点反而省 token，是有意取舍 |
-| 事件日志按日期分文件 | 几十个文件没问题，上百个时需日期→事件锚点映射 |
+| `reinforce()` 无调用点 | 全项目 0 次调用。缺可靠的「这条是否被采用」信号，故意留空 |
+| 检索靠关键词，无向量 | 线索层实测 dev 100% / holdout 0%，证明字面方案有天花板（见十七） |
+| 合并建议要人工确认 | 错误合并的代价覆盖不了收益 |
+| 衰减 14 天统一 | 长期项目可能偏短，但无数据前不改 |
+| 事件日志按日期分文件 | 几十个文件没问题，上百个时需日期→锚点映射 |
+| 线索层不泛化 | 只覆盖「预先想到的说法」，不是可以修的缺陷（见十七） |
+| 跨作用域比较的是写入序 | Session 的 `#10` 和 Global 的 `#10` 不是同一条时间线，不能跨作用域比大小 |
+
+### 已被实测推翻
+
+| 曾经的担心 | 实测 |
+|---|---|
+| **索引全量重建会成为瓶颈** | 1.5 ms（200 条）。真正慢的是打分函数每次读文件，已修（见二十） |
+| **`_root_of()` 粒度粗是问题** | 是问题但不是当前瓶颈。组块内已按分数排序，颗粒度调整排在数据之后 |
+| **关键词检索需要 BM25** | 2-gram + 同义词把 Recall 从 0.86 提到 0.98，BM25 的边际收益未证明 |
+
+### 遗留的不一致（不是设计取舍）
+
+| 项 | 说明 |
+|---|---|
+| CLI / HTTP 入口没接入新机制 | 仍用 `build_chunks`，读不到 Global 偏好和 `[PREFS]`（见第九节） |
+| key 归并只记日志 | `squash()` 理论上可能合并语义无关的 key（`ab.c` 与 `a.bc` 都变 `abc`），概率极低，先进日志观察 |
 
 ---
 
