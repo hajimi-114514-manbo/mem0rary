@@ -466,7 +466,7 @@ CHUNK_TOTAL_CAP    = 480  # 2026-12-06 从 320 提到 480（组块要带完整 t
 字符上限（`CHUNK_TOTAL_CAP=480`）只是 token 的粗略代理——中文约 1.5-2 字符/token，英文约 4 字符/token。所以 `recall_block()` 出口有一道硬校验：
 
 ```python
-MEM_TOKEN_BUDGET = 1200
+MEM_TOKEN_BUDGET = 1800
 
 def estimate_tokens(text):
     cjk = sum(1 for ch in text if "\u4e00" <= ch <= "\u9fff")

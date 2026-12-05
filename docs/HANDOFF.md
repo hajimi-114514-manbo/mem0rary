@@ -589,7 +589,8 @@ GET  /jobs/{id}            ->  {"state":"done","result":{"answer":"...","steps":
   · [projectc] owner=王五; budget=120万
 ```
 
-`CHUNK_ROOT_MAX = 3`，对应 3-5 组块上限。
+`CHUNK_ROOT_DEFAULT = 3`、`CHUNK_ROOT_MAX = 5`，对应 3-5 组块上限。
+（当时 `CHUNK_ROOT_MAX` 也是 3；后来改成 5 以提高上限、默认仍取 3。）
 
 **2. 事件锚点**
 
