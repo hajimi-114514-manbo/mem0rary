@@ -485,6 +485,15 @@ class HarnessWindow(QMainWindow):
         self.btn_doctor.clicked.connect(self.on_doctor)
         tools_row.addWidget(self.btn_doctor)
 
+        # Global preferences need a way in that does not depend on dream guessing
+        # them from conversation. Until now data/memory/global/ stayed empty simply
+        # because nothing could write to it directly.
+        self.btn_pref = QToolButton()
+        self.btn_pref.setText("偏好")
+        self.btn_pref.setToolTip("管理跨会话的长期偏好（Global Memory）")
+        self.btn_pref.clicked.connect(self.on_preferences)
+        tools_row.addWidget(self.btn_pref)
+
         tools_row.addStretch(1)
         clay.addLayout(tools_row)
 
@@ -955,6 +964,143 @@ class HarnessWindow(QMainWindow):
         dlg.exec()
         self.refresh_lists()
         self.set_status("待审队列已更新")
+
+    def on_preferences(self):
+        """Manage Global preferences -- the cross-session layer.
+
+        This exists because Global memory had no way in. dream only derives values
+        from conversation, and the review queue only handles rejections, so
+        data/memory/global/ could stay empty forever no matter how much the user
+        wanted persistent preferences.
+
+        Global is for things that are true across every session: answer language,
+        verbosity, environment. Project-specific decisions belong elsewhere and
+        are deliberately not offered here.
+        """
+        import memory_store as mstore
+
+        dlg = QDialog(self)
+        dlg.setWindowTitle("长期偏好（Global）")
+        dlg.resize(640, 460)
+        lay = QVBoxLayout(dlg)
+        lay.setContentsMargins(16, 14, 16, 14)
+        lay.setSpacing(10)
+
+        hint = QLabel(
+            "这些偏好对所有会话生效。适合放：回答语言、详细程度、常用环境。\n"
+            "不适合放：某个项目的具体决定（那属于项目记忆，尚未实现）。")
+        hint.setObjectName("dim")
+        hint.setWordWrap(True)
+        lay.addWidget(hint)
+
+        # ---- existing preferences
+        lst = QListWidget()
+        lst.setMinimumHeight(180)
+
+        def refresh():
+            lst.clear()
+            store = mstore.get_store("global")
+            if not store.exists():
+                return
+            with store.activate():
+                rows = mstore.active_decisions()
+            for did, v in rows:
+                item = QListWidgetItem(
+                    "%s = %s" % (v.get("topic", ""), v.get("value", "")))
+                item.setData(Qt.ItemDataRole.UserRole, did)
+                item.setToolTip("key: %s" % v.get("topic_key", "-"))
+                lst.addItem(item)
+
+        refresh()
+        lay.addWidget(lst, 1)
+
+        # ---- add / edit row
+        form = QHBoxLayout()
+        form.setSpacing(6)
+        lbl_name = QLabel("名称")
+        lbl_name.setObjectName("mute")
+        form.addWidget(lbl_name)
+        ed_name = QLineEdit()
+        ed_name.setPlaceholderText("如 回答语言")
+        form.addWidget(ed_name, 1)
+        lbl_val = QLabel("值")
+        lbl_val.setObjectName("mute")
+        form.addWidget(lbl_val)
+        ed_val = QLineEdit()
+        ed_val.setPlaceholderText("如 默认中文")
+        form.addWidget(ed_val, 2)
+        lay.addLayout(form)
+
+        # key is derived from the name so the user never has to know the a.b rule;
+        # it still has to pass write_guard, which will complain if it is unusable
+        def derive_key(name):
+            import re as _re
+            base = _re.sub(r"\s+", "", (name or "").strip())
+            if not base:
+                return ""
+            return "user.pref." + base[:24]
+
+        def add():
+            name = ed_name.text().strip()
+            val = ed_val.text().strip()
+            if not name or not val:
+                QMessageBox.information(dlg, "提示", "名称和值都要填。")
+                return
+            key = derive_key(name)
+            store = mstore.get_store("global")
+            try:
+                with store.activate():
+                    mstore.write_decision(name, val, topic_key=key,
+                                          source_type="explicit_user",
+                                          evidence="用户手动添加于偏好面板")
+            except Exception as e:
+                QMessageBox.warning(dlg, "写入失败", repr(e))
+                return
+            ed_name.clear()
+            ed_val.clear()
+            refresh()
+            self.chat.add("sys", "已添加长期偏好：%s = %s" % (name, val))
+
+        def remove():
+            item = lst.currentItem()
+            if not item:
+                QMessageBox.information(dlg, "提示", "先选一条。")
+                return
+            text = item.text()
+            if QMessageBox.question(
+                    dlg, "删除",
+                    "删除偏好「%s」？\n（会标记为 reverted，可从历史恢复）" % text,
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
+                return
+            did = item.data(Qt.ItemDataRole.UserRole)
+            store = mstore.get_store("global")
+            try:
+                with store.activate():
+                    mstore.revert_decision(did, "用户在偏好面板删除")
+            except Exception as e:
+                QMessageBox.warning(dlg, "删除失败", repr(e))
+                return
+            refresh()
+            self.chat.add("sys", "已删除长期偏好：%s" % text)
+
+        row = QHBoxLayout()
+        b_add = QPushButton("添加")
+        b_add.setObjectName("accent")
+        b_add.clicked.connect(add)
+        b_del = QPushButton("删除")
+        b_del.clicked.connect(remove)
+        b_close = QPushButton("关闭")
+        b_close.clicked.connect(dlg.reject)
+        row.addWidget(b_add)
+        row.addWidget(b_del)
+        row.addStretch(1)
+        row.addWidget(b_close)
+        lay.addLayout(row)
+
+        ed_val.returnPressed.connect(add)
+        dlg.exec()
+        self.set_status("长期偏好已更新")
 
     def on_doctor(self):
         self.note_activity()
