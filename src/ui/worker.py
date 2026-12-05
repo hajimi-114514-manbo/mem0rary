@@ -3,6 +3,7 @@
 # Qt requires that no widget be touched outside the GUI thread. The agent loop
 # takes seconds to minutes, so it runs in a QThread and reports back through
 # signals. Cancellation is cooperative: the thread checks a flag between steps.
+import urllib.error
 import json
 import threading
 import os
@@ -27,6 +28,36 @@ import reader as reader_mod   # noqa: E402
 import tool_registry            # noqa: E402
 import model_manager            # noqa: E402
 import profiles as profl        # noqa: E402
+
+
+class ModelCallError(RuntimeError):
+    """A model call failed in a way worth explaining rather than dumping."""
+
+
+def _explain_http_error(code, detail):
+    """Turn a server error body into one actionable sentence."""
+    text = (detail or "").strip()
+    # the server wraps its reason in a JSON envelope
+    try:
+        import json as _json
+        obj = _json.loads(text)
+        err = obj.get("error") or {}
+        text = err.get("message") or text
+    except Exception:
+        pass
+
+    low = text.lower()
+    if "parse tool call" in low or "tool call argument" in low:
+        return ("模型生成的工具参数不是合法 JSON，服务端拒绝执行。\n"
+                "通常是命令里有引号或反斜杠没转义。\n"
+                "可以重试，或把它拆成更简单的命令。\n\n服务端原文：%s"
+                % text[:400])
+    if "exceed" in low or "context" in low:
+        return ("上下文超限，服务端拒绝请求。\n"
+                "先精简对话或降低注入内容再试。\n\n服务端原文：%s" % text[:400])
+    if code == 500:
+        return "模型服务返回 500。\n\n服务端原文：%s" % (text[:400] or "(无内容)")
+    return "模型服务返回 HTTP %s。\n\n服务端原文：%s" % (code, text[:400])
 
 
 class TaskWorker(QThread):
@@ -107,6 +138,7 @@ class TaskWorker(QThread):
         deltas and returns the same structure the caller already expects.
         """
         import urllib.request
+        import urllib.error
 
         base = model_manager.base_url() or "http://127.0.0.1:8090/v1"
         key = model_manager.active_model()
@@ -134,7 +166,24 @@ class TaskWorker(QThread):
         usage = {}
         finish = None
 
-        with urllib.request.urlopen(req, timeout=600) as r:
+        # A 500 here is usually the server rejecting the MODEL's output, not a
+        # client fault: the most common cause is a tool call whose arguments are
+        # not valid JSON (observed: curl command with an unclosed quote, "syntax
+        # error at column 30, missing closing quote"). Left uncaught, that reaches
+        # run() and the user sees a raw traceback for something recoverable.
+        try:
+            resp = urllib.request.urlopen(req, timeout=600)
+        except urllib.error.HTTPError as e:
+            detail = ""
+            try:
+                detail = e.read().decode("utf-8", "replace")
+            except Exception:
+                pass
+            raise ModelCallError(_explain_http_error(e.code, detail)) from e
+        except Exception as e:
+            raise ModelCallError("无法连接模型服务：%s" % e) from e
+
+        with resp as r:
             for raw in r:
                 line = raw.strip()
                 if not line or not line.startswith(b"data:"):
@@ -383,6 +432,10 @@ class TaskWorker(QThread):
     def run(self):
         try:
             self._run()
+        except ModelCallError as e:
+            # already explained in plain language; a traceback here would bury it
+            self.failed.emit(str(e))
+            self._emit_state("failed")
         except Exception:
             self.failed.emit(traceback.format_exc(limit=6))
             self._emit_state("failed")
@@ -467,6 +520,14 @@ class TaskWorker(QThread):
             "你是本地编码代理，运行在 4K 窗口里。只依据注入的 [STATE]/[MEM] 保持连续。\n"
             "一次只做一步。需要动手就调用工具，不要先长篇解释。\n"
             "改文件前先 read_file。命令失败先读错误输出再重试。\n"
+            # Tool arguments are serialised as JSON, so a command containing quotes
+            # or backslashes has to survive two layers of escaping. The most common
+            # hard failure observed is the server rejecting the call outright:
+            #   Failed to parse tool call arguments as JSON: missing closing quote
+            # which costs a whole turn. Telling the model to keep commands simple
+            # is cheaper than retrying.
+            "命令越简单越好：先用最短的形式跑通，再加参数。\n"
+            "命令里避免嵌套引号和反斜杠，需要时先写成脚本再执行。\n"
             "任务完成时调用 final_answer 提交结论。输出简短，中文。",
             "[STATE] " + state_line,
         ]
