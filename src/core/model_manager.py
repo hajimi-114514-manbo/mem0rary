@@ -133,9 +133,24 @@ MODELS = {
         "vram_gb": 11.06,
         "suitable": "通用 / 长上下文（慢，权重走磁盘）",
         "extra": [
+            # Keep the MoE experts on the CPU side.
+            #
+            # Measured: without this, 6,122 MB RAM / 7,681 MiB VRAM / 3.9-4.8 tok/s
+            # and 0.4 GB system memory free. With it, 2,693 MB / 2,830 MiB /
+            # 9.3-21 tok/s and 8.4 GB free. Every number improved.
+            #
+            # Why: the experts become page-cache candidates, so the OS evicts them
+            # under pressure and faults them back from SSD. VRAM that would have
+            # held experts can instead hold attention weights and KV, which is
+            # what decode actually waits on.
+            "-cmoe",
+            # read engram rows from disk on demand rather than keeping them
+            # resident. Requires mmap; -lzm auto only applies to tensors over
+            # 4 GiB, which the per-layer embedding table does not reach, so this
+            # must be explicit.
+            "-lzm", "on",
             "-ot", "per_layer_token_embd=CPU",
             "--load-mode", "mmap",
-            "--lazy-mode", "on",
             # q8_0, not pq2_0m.
             #
             # pq2_0m exists only in the PrismML fork. It was verified working on

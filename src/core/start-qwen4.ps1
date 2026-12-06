@@ -24,7 +24,9 @@ param(
     # re-sent every turn and does not live in the cache -- but on a long
     # conversation early detail will blur. Drop to q8_0 if answers start
     # contradicting themselves.
-    [string]$CacheType = "pq2_0m",
+    # q8_0, not pq2_0m: pq2_0m exists only in the PrismML fork, and this script
+    # launches the mainline b13024 build.
+    [string]$CacheType = "q8_0",
     [switch]$Status,
     [switch]$Stop,
     [switch]$NoEvict
@@ -32,7 +34,10 @@ param(
 
 $ErrorActionPreference = 'Continue'
 
-$Server = 'D:\scripts\ai\llama-prism\llama-server.exe'
+# b13024 build. The prism binary cannot parse qwen4's vocabulary
+# ("unknown pre-tokenizer type: 'qwen4'") even though it implements the
+# architecture, so it is not usable here.
+$Server = 'D:\scripts\ai\llama-new\bin\llama-server.exe'
 $LogDir = 'D:\Tools\bonsai-agent\logs'
 $AllPorts = @(8090, 8091, 8092)
 
@@ -174,9 +179,18 @@ $log = Join-Path $LogDir "server-qwen4.log"
 # host memory and reads it lazily from disk -- that is what makes 8 GB viable.
 $serverArgs = @(
     '-m', $Model,
-    '--load-mode', 'mmap',
-    '--lazy-mode', 'on',
+    # Keep the MoE experts on the CPU side. Measured on this machine, same model
+    # and prompts: without it 6,122 MB RAM / 7,681 MiB VRAM / 3.9-4.8 tok/s and
+    # 0.4 GB free; with it 2,693 MB / 2,830 MiB / 9.3-21 tok/s and 8.4 GB free.
+    # Every number improved. The experts become page-cache candidates, so the OS
+    # evicts them to SSD under pressure while VRAM keeps what decode waits on.
+    '-cmoe',
+    # read engram rows from disk on demand instead of keeping them resident.
+    # Requirement: mmap. -lzm auto only covers tensors above 4 GiB, and the
+    # per-layer table is under that, so this has to be explicit.
+    '-lzm', 'on',
     '-ot', 'per_layer_token_embd=CPU',
+    '--load-mode', 'mmap',
     '-ngl', '99',
     '-fa', 'on',
     '-c', "$Ctx",
