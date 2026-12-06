@@ -371,14 +371,12 @@ class HarnessWindow(QMainWindow):
         lbl_ex.setObjectName("mute")
         tr.addWidget(lbl_ex)
         self.combo_reason = QComboBox()
-        for key, label in (("off", "关闭"), ("medium", "medium"),
-                           ("xhigh", "xhigh")):
-            self.combo_reason.addItem(label, key)
         tr.addWidget(self.combo_reason, 1)
         mp.body.addLayout(tr)
         # applied on selection: the mode travels in each request's
         # chat_template_kwargs, so there is nothing to defer
         self.combo_reason.currentIndexChanged.connect(self.on_reason_changed)
+        self._populate_reason_modes()
 
 
 
@@ -675,6 +673,8 @@ class HarnessWindow(QMainWindow):
             # the status bar is about residency and is refreshed by the snapshot
             # timer; writing the selection into it made it read "未加载" after a
             # round trip through another model
+        # the thinking dropdown lists per-model tiers: Qwen4 has no "medium"
+        self._populate_reason_modes()
         self.refresh_sessions()
 
     def on_switch_model(self):
@@ -760,6 +760,41 @@ class HarnessWindow(QMainWindow):
         if j >= 0:
             self.combo_reason.setCurrentIndex(j)
 
+
+    # Harness mode -> visible label, per model.
+    #
+    # The stored value is always the harness key (off/medium/xhigh) so
+    # settings.json keeps one vocabulary across models. What differs is the label
+    # and, in model_manager.thinking_payload, the wire value: Qwen4 has no
+    # "medium" tier, and calling it "medium" in the UI while sending "high" would
+    # be dishonest.
+    REASON_LABELS = {
+        "bonsai": (("off", "关闭"), ("medium", "medium"), ("xhigh", "xhigh")),
+        "qwen4":  (("off", "关闭"), ("medium", "high"), ("xhigh", "xhigh")),
+    }
+
+    def _populate_reason_modes(self):
+        """Refill the thinking dropdown for the currently selected model."""
+        combo = getattr(self, "combo_reason", None)
+        if combo is None:
+            return
+        key = self.combo_model.currentData() if hasattr(self, "combo_model") else None
+        pairs = self.REASON_LABELS.get(key, self.REASON_LABELS["bonsai"])
+
+        prev = combo.currentData()
+        combo.blockSignals(True)
+        combo.clear()
+        for mode, label in pairs:
+            combo.addItem(label, mode)
+        # keep the user's choice if the new model still offers it
+        idx = combo.findData(prev if prev else "off")
+        combo.setCurrentIndex(idx if idx >= 0 else 0)
+        combo.blockSignals(False)
+
+        if key == "qwen4":
+            combo.setToolTip("Qwen4 没有 medium 档；medium 映射为 high。")
+        else:
+            combo.setToolTip("")
 
     def on_reason_changed(self, _index=None):
         """Persist the thinking mode as soon as it is picked."""
