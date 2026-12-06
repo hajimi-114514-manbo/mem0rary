@@ -87,14 +87,28 @@ class IdleManager:
 
         # Import here so this module stays importable without the model layer.
         import model_manager
+
+        # Read the cache first (it is free), but never conclude "nothing to do"
+        # from a cache that has not been filled: that would leave a model holding
+        # VRAM indefinitely while the UI claims auto-unload is active. Refresh and
+        # re-read when the cache looks empty.
         snap = model_manager.status_snapshot()
+        if not snap or not (snap.get("models") or []):
+            try:
+                model_manager.publish_snapshot()
+                snap = model_manager.status_snapshot()
+            except Exception:
+                pass
         resident = [m for m in (snap.get("models") or []) if m.get("running")]
         if not resident:
             # nothing to free; push the deadline out so we do not re-check every tick
             self._last_activity = time.monotonic()
             return False
 
-        names = ", ".join(m.get("name", "?") for m in resident)
+        # status() rows use "label"; "name" never existed, so the message used
+        # to read "正在卸载 ?" -- confusing when two models share a port and the
+        # user needs to know which one is going away
+        names = ", ".join(m.get("label") or m.get("key") or "?" for m in resident)
         minutes = limit // 60
         # reset first: the unload is asynchronous, and a second tick arriving
         # before it finishes would otherwise fire the notification twice

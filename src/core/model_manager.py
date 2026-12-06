@@ -533,10 +533,60 @@ def switch(key=DEFAULT_KEY, ctx=None, verbose=True):
     return ok, lines
 
 
+def _listener_exe(port):
+    """Executable path of the process listening on `port`, or None.
+
+    Used to tell models apart on a shared port. Costs one PowerShell spawn, so
+    callers should only reach for it when a port is actually listening.
+    """
+    pid = find_listener_pid(port)
+    if not pid:
+        return None, None
+    try:
+        q = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-Command",
+             "(Get-CimInstance Win32_Process -Filter \"ProcessId=%d\").ExecutablePath" % pid],
+            capture_output=True, text=True, timeout=15, **_spawn_kwargs())
+        exe = (q.stdout or "").strip()
+        return pid, (exe or None)
+    except Exception:
+        return pid, None
+
+
+def resident_key():
+    """Which model spec currently owns its port, or None.
+
+    Falls back to the recorded active model when the process cannot be identified,
+    because reporting nothing would make the idle manager skip a model that is in
+    fact holding VRAM -- the exact case this whole mechanism exists to prevent.
+    """
+    for key, spec in MODELS.items():
+        if not port_up(spec["port"]):
+            continue
+        _pid, exe = _listener_exe(spec["port"])
+        want = (spec.get("bin") or BIN)
+        if exe and os.path.normcase(exe) == os.path.normcase(want):
+            return key
+        # could not read the path: trust the recorded state rather than guess
+        if not exe:
+            rec = active_model()
+            return rec if rec else key
+        # a different build answered -- this spec is not the resident one
+        continue
+    return None
+
+
 def status():
     active = active_model()
+    # Both models share one port, so `port is up` cannot say which model is
+    # resident. Identify the process instead; without this, every entry sharing
+    # the port reports running=True and the idle manager tries to unload models
+    # that are not loaded.
+    resident = resident_key()
+
     rows = []
     for key, spec in MODELS.items():
+        is_resident = (key == resident)
         rows.append({
             "key": key,
             "label": spec["label"],
@@ -544,8 +594,10 @@ def status():
             "vram": spec["vram_gb"],
             "ctx": spec["ctx"],
             "suitable": spec["suitable"],
-            "loaded": (key == active),
-            "running": port_up(spec["port"]),
+            # `loaded` follows the actual process, not the saved preference:
+            # a stale active_model.json should not claim a model is up
+            "loaded": is_resident,
+            "running": is_resident,
         })
     return {"active": active, "models": rows, "vram_used_mib": _vram_used_mib()}
 
