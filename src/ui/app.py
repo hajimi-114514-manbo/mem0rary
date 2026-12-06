@@ -317,7 +317,9 @@ class HarnessWindow(QMainWindow):
         llay.setSpacing(10)
 
         mp = Panel("模型")
-        self.lbl_model_name = QLabel("Bonsai 27B")
+        _init_key = model_manager.active_model() or model_manager.DEFAULT_KEY
+        _init_spec = model_manager.MODELS.get(_init_key, {})
+        self.lbl_model_name = QLabel(_init_spec.get("label", "Bonsai 27B"))
         self.lbl_model_name.setObjectName("title")
         mp.add(self.lbl_model_name)
         row = QHBoxLayout()
@@ -339,6 +341,10 @@ class HarnessWindow(QMainWindow):
                 self.combo_model.setCurrentIndex(_i)
         self.combo_model.setToolTip(
             "同一时间只能加载一个模型。切换会先卸载当前的。")
+        # Picking a different model must re-filter the session list immediately.
+        # Without this the header kept the old model name and the list kept
+        # showing sessions whose memory the new model cannot read.
+        self.combo_model.currentIndexChanged.connect(self.on_model_selected)
         row_model.addWidget(self.combo_model, 1)
         mp.body.addLayout(row_model)
 
@@ -655,6 +661,22 @@ class HarnessWindow(QMainWindow):
         model_manager.publish_snapshot()
         self.update_model_view()
 
+    def on_model_selected(self, _index=None):
+        """React to the model dropdown without loading anything.
+
+        Selecting is not loading: the user may be browsing which model a
+        conversation belongs to. Only the label and the list follow the choice.
+        """
+        key = self.combo_model.currentData()
+        spec = model_manager.MODELS.get(key)
+        if spec:
+            # the panel heading follows the SELECTION (it labels the list below)
+            self.lbl_model_name.setText(spec["label"])
+            # the status bar is about residency and is refreshed by the snapshot
+            # timer; writing the selection into it made it read "未加载" after a
+            # round trip through another model
+        self.refresh_sessions()
+
     def on_switch_model(self):
         self.note_activity()
         if self.bg and self.bg.isRunning():
@@ -765,6 +787,8 @@ class HarnessWindow(QMainWindow):
         busy = bool(self.bg and self.bg.isRunning())
         if active:
             self.model_label.setText("模型: %s" % model_manager.MODELS[active]["label"])
+            if hasattr(self, "lbl_model_name"):
+                self.lbl_model_name.setText(model_manager.MODELS[active]["label"])
             self.btn_switch.setText("切换")
             self.btn_switch.setEnabled(not busy)
             self.btn_unload.setEnabled(not busy)
@@ -1353,7 +1377,34 @@ class HarnessWindow(QMainWindow):
         self.session_list.clear()
         show_archived = bool(self.btn_show_archived.isChecked())
 
-        for r in sess_mod.list_sessions(limit=100, include_archived=show_archived):
+        # Filter by the model chosen above the list. Memory is partitioned per
+        # model, so a Qwen4 session opened while Bonsai is selected resolves to a
+        # memory tree the model cannot see -- the conversation would appear to
+        # have lost its decisions and facts.
+        #
+        # Sessions written before partitioning have no model recorded. They are
+        # shown under Bonsai, which was the only model then, rather than being
+        # hidden where the user would think they were deleted.
+        want = self.combo_model.currentData() if hasattr(self, "combo_model") else None
+
+        def belongs(rec):
+            owner = (rec.get("model") or "").strip().lower()
+            if not owner:
+                return want in (None, "bonsai")
+            return want is None or owner == want
+
+        rows = [r for r in sess_mod.list_sessions(limit=100,
+                                                  include_archived=show_archived)
+                if belongs(r)]
+        if not rows:
+            hint = "该模型还没有会话"
+            it = QListWidgetItem(hint)
+            it.setFlags(Qt.ItemFlag.NoItemFlags)
+            it.setForeground(QColor(theme.t("text_mute")))
+            self.session_list.addItem(it)
+            return
+
+        for r in rows:
             # two-line row like DSH: title on top, metadata beneath
             # Elide by available pixels rather than a fixed character count.
             avail = max(120, self.session_list.viewport().width() - 30)

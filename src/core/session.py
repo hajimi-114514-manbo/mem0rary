@@ -187,6 +187,10 @@ def list_sessions(limit=20, include_archived=True):
             "id": sid,
             "title": s.title,
             "archived": archived,
+            # which model produced this session. Memory is partitioned per model,
+            # so the UI filters the list by it; a session without meta predates
+            # partitioning and belongs to whatever the user was running then.
+            "model": (meta.get("model") or "").strip(),
             "when": datetime.fromtimestamp(mtime).strftime("%Y-%m-%d %H:%M"),
             "bytes": size,
             "events": len(s.events),
