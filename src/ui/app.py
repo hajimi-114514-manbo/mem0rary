@@ -1555,9 +1555,17 @@ class HarnessWindow(QMainWindow):
             elif k == "assistant":
                 self.chat.add("agent", e.get("text", ""))
             elif k == "tool":
-                self.chat.add_tool(e.get("name", "?"), "",
-                                   "(%d 字符%s)" % (e.get("result_chars", 0),
-                                                    ", 已裁剪" if e.get("pruned") else ""))
+                # Replay the stored output, not a character count.
+                #
+                # The event carries result=pruned_text (worker.py writes it next
+                # to result_chars). Passing the count here meant reopening a
+                # session replaced every tool result with "(47 字符)" and there
+                # was nothing left to expand.
+                body = e.get("result")
+                if not body:
+                    body = "(%d 字符%s)" % (e.get("result_chars", 0),
+                                            ", 已裁剪" if e.get("pruned") else "")
+                self.chat.add_tool(e.get("name", "?"), "", body)
         self.set_status("已打开会话 %s" % sid[-13:])
 
     # ------------------------------------------------------------ task flow

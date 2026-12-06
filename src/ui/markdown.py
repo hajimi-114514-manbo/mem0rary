@@ -211,7 +211,13 @@ pre.live {
     font-family: "Cascadia Mono", Consolas, monospace;
     font-size: 11.5px; color: %(accent)s;
     white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    /* <summary> ships a disclosure triangle and a focus ring; keep the first
+       (it signals the card opens) and drop the second */
+    cursor: pointer; list-style: none; outline: none;
 }
+.toolhead::-webkit-details-marker { color: %(accent)s; }
+/* a closed card must show only its head, not reserve space for the body */
+details.toolcard:not([open]) > pre.toolout { display: none; }
 .toolout {
     margin: 0; padding: 9px 12px; overflow-x: auto;
     font-family: "Cascadia Mono", Consolas, monospace;

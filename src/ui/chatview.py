@@ -270,11 +270,17 @@ class ChatView(QWebEngineView):
         card_id = "tool-%d" % self._tool_seq
         text = result or ""
 
+        # <details> rather than a JS toggle: every structural change rebuilds the
+        # DOM, which discards listeners. The browser keeps its own open/closed
+        # state per element, so the card stays usable after a re-render.
+        #
+        # Closed by default: a tool result can be thousands of characters and
+        # would otherwise bury the conversation it belongs to.
         html = (
-            '<div class="toolcard" id="%s">'
-            '<div class="toolhead">%s</div>'
+            '<details class="toolcard" id="%s">'
+            '<summary class="toolhead">%s</summary>'
             '<pre class="toolout"></pre>'
-            '</div>' % (card_id, mdr._html.escape(head)))
+            '</details>' % (card_id, mdr._html.escape(head)))
         self._items.append(("__raw__", html))
         self._rerender()
         self._stream_tool_text(card_id, text)
