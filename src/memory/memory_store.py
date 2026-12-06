@@ -72,10 +72,81 @@ def set_root(path):
 
 
 def session_dir(session_id=None):
+    """Directory for the active session, partitioned by model when possible.
+
+    Memory is separated per model because a dream pass is model-driven: a low-bit
+    model that misreads a table writes decisions a larger model would never write,
+    and the next session would inherit them as established context. The two setups
+    also carry different budgets (6K planned vs 1M native), so one tuning cannot
+    serve both.
+
+    Session meta has recorded `model` all along; this is the first code that reads
+    it. When the meta is missing or unreadable the legacy path is used, so an old
+    session stays reachable instead of appearing to vanish after the change.
+    """
     sid = session_id or _ACTIVE_SESSION
     if not sid:
         return MEM                    # fall back to the legacy global location
+
+    # Partitioned layout first, then the pre-partition location. Checking in this
+    # order keeps existing conversations addressable while new ones get their own
+    # per-model tree.
+    try:
+        import model_scope as _ms
+        owner = _session_model(sid)
+        if owner:
+            found, how = _ms.resolve_session_dir(sid, model_id=owner,
+                                                 meta_model=owner)
+            if found:
+                return found
+            # first time we see this session for this model: give it a tree
+            return _ms.ensure_session_dir(sid, owner)
+        # unknown owner (no meta yet, nothing passed): stay on the legacy path so
+        # a session created before partitioning -- or by a caller that has not
+        # recorded its model yet -- remains reachable
+        found, how = _ms.resolve_session_dir(sid)
+        if found:
+            return found
+    except Exception:
+        pass
+
     return os.path.join(MEM, "sessions", sid)
+
+
+def _session_model(session_id):
+    """Model that owns a session, from its .meta.json.
+
+    Two places are checked because the two session stores evolved separately:
+    data/sessions/<id>.meta.json is the harness log, data/memory/sessions/<id>/
+    is the memory tree. Whichever exists wins; if neither, the caller falls back
+    to the currently active model.
+    """
+    import json as _json
+
+    candidates = [
+        os.path.join(os.path.dirname(MEM), "sessions", session_id + ".meta.json"),
+        os.path.join(MEM, "sessions", session_id + ".meta.json"),
+    ]
+    for p in candidates:
+        if not os.path.isfile(p):
+            continue
+        try:
+            with open(p, "r", encoding="utf-8") as f:
+                meta = _json.load(f)
+            m = (meta.get("model") or "").strip()
+            if m:
+                return m
+        except Exception:
+            continue
+
+    # No meta and no explicit owner: return None rather than guessing.
+    #
+    # Consulting model_manager here made session_dir() depend on which model
+    # happened to be loaded, so the same session resolved to different directories
+    # before and after a switch. Worse, it silently rerouted sessions that were
+    # created without meta -- including fixtures and any caller that had not
+    # written its meta yet -- into a partition the caller would never read back.
+    return None
 
 
 _SESSION_LOCK = threading.RLock()

@@ -105,6 +105,30 @@ MODELS = {
         "suitable": "编码代理 / 工具调用",
         "extra": [],
     },
+    # Qwen4 ships as two files: the main weights and a 10.7 GB n-gram table
+    # (engram). The engram is offloaded to host memory and read lazily from disk,
+    # which is the only reason 8 GB of VRAM is enough at all.
+    #
+    # The sampling values are not optional for low-bit quants: Unsloth measured
+    # UD-IQ2 and below looping without min-p and a presence penalty.
+    "qwen4": {
+        "label": "Qwen4 35B-A3B",
+        "port": PORT,
+        "model": r"D:\scripts\ai\models\qwen4-35b-a3b\Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf",
+        "ctx": 8192,
+        "vram_gb": 11.06,
+        "suitable": "通用 / 长上下文（慢，权重走磁盘）",
+        "extra": [
+            "-ot", "per_layer_token_embd=CPU",
+            "--load-mode", "mmap",
+            "--lazy-mode", "on",
+            "--min-p", "0.01",
+            "--presence-penalty", "1.5",
+            "--temp", "1.0",
+            "--top-p", "0.95",
+            "--top-k", "20",
+        ],
+    },
 }
 
 DEFAULT_KEY = "bonsai"
@@ -264,14 +288,55 @@ def kill_port(port):
 
 
 def unload_all(keep_port=None):
-    """Stop every model server except the one on keep_port."""
+    """Stop every model server except the one on keep_port.
+
+    Two passes, and the second one matters:
+
+      1. every port in MODELS
+      2. every running llama-server process, by name
+
+    Pass 2 exists because a server started by hand (or by start-qwen4.ps1) is
+    not necessarily in MODELS. Missing it is not a slowdown on an 8 GB card: the
+    previous model keeps its VRAM, the next load allocates on top of it, and the
+    result is an OOM with two models half-resident. Killing by name is safe here
+    because the name is specific -- `llama-server` -- and other processes on
+    these ports are still protected by kill_port's own identity check.
+    """
     stopped = []
+
+    # pass 1: known ports
     for key, spec in MODELS.items():
         if spec["port"] == keep_port:
             continue
         if port_listening(spec["port"]):
             if kill_port(spec["port"]):
                 stopped.append(key)
+
+    # pass 2: anything else holding VRAM under the same binary name
+    keep_pid = find_listener_pid(keep_port) if keep_port else 0
+    try:
+        q = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-Command",
+             "Get-Process -Name llama-server -ErrorAction SilentlyContinue | "
+             "ForEach-Object { $_.Id }"],
+            capture_output=True, text=True, timeout=20, **_spawn_kwargs())
+        pids = [int(x) for x in (q.stdout or "").split() if x.strip().isdigit()]
+    except Exception:
+        pids = []
+
+    for pid in pids:
+        if keep_pid and pid == keep_pid:
+            continue
+        try:
+            os.kill(pid, 9)
+        except Exception:
+            try:
+                subprocess.run(["taskkill", "/F", "/PID", str(pid)],
+                               capture_output=True, timeout=10, **_spawn_kwargs())
+            except Exception:
+                continue
+        stopped.append("pid:%d" % pid)
+
     return stopped
 
 
@@ -380,9 +445,43 @@ def switch(key=DEFAULT_KEY, ctx=None, verbose=True):
 
     stopped = unload_all(keep_port=spec["port"])
     if stopped:
-        lines.append("卸载 %s ..." % ", ".join(MODELS[s]["label"] for s in stopped))
+        names = []
+        for s in stopped:
+            # pass 2 reports raw pids, pass 1 reports model keys
+            names.append(MODELS[s]["label"] if s in MODELS else s)
+        lines.append("卸载 %s ..." % ", ".join(names))
 
     wait_for_release(baseline_used)
+
+    # Refuse to load on top of something we could not evict.
+    #
+    # Two distinct failures are guarded here:
+    #   * a foreign process holds the port -- load() would return True and the
+    #     harness would quietly talk to the wrong model
+    #   * a llama-server survived eviction -- loading a second one on an 8 GB
+    #     card means an OOM with two half-resident models
+    if port_listening(spec["port"]):
+        pid = find_listener_pid(spec["port"])
+        owner = "?"
+        try:
+            q = subprocess.run(
+                ["powershell.exe", "-NoProfile", "-Command",
+                 "(Get-CimInstance Win32_Process -Filter \"ProcessId=%d\").Name" % pid],
+                capture_output=True, text=True, timeout=15, **_spawn_kwargs())
+            owner = (q.stdout or "").strip() or "?"
+        except Exception:
+            pass
+        if owner.lower() == "llama-server.exe":
+            lines.append(
+                "端口 %d 仍被 llama-server (PID %s) 占用，拒绝再加载一个模型。"
+                % (spec["port"], pid))
+            lines.append("先执行 unload_all() 或手动结束该进程。")
+        else:
+            lines.append(
+                "端口 %d 被非 llama-server 进程占用：%s (PID %s)。"
+                % (spec["port"], owner, pid))
+            lines.append("不会动它。换端口或先释放。")
+        return False, lines
 
     ok, sub = load(key, ctx=ctx)
     lines.extend(sub)

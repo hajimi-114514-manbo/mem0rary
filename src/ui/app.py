@@ -323,6 +323,25 @@ class HarnessWindow(QMainWindow):
         row = QHBoxLayout()
         row.setSpacing(6)
         # one model only, so the button just toggles resident state
+        # model selector: the harness can hold only ONE model at a time, so this
+        # is the single place the choice is made. Switching evicts first.
+        row_model = QHBoxLayout()
+        lbl_m = QLabel("模型")
+        lbl_m.setObjectName("mute")
+        row_model.addWidget(lbl_m)
+        self.combo_model = QComboBox()
+        for _k, _spec in model_manager.MODELS.items():
+            self.combo_model.addItem(_spec["label"], _k)
+        _cur = model_manager.active_model()
+        if _cur:
+            _i = self.combo_model.findData(_cur)
+            if _i >= 0:
+                self.combo_model.setCurrentIndex(_i)
+        self.combo_model.setToolTip(
+            "同一时间只能加载一个模型。切换会先卸载当前的。")
+        row_model.addWidget(self.combo_model, 1)
+        mp.body.addLayout(row_model)
+
         self.btn_switch = QPushButton("加载")
         self.btn_switch.setObjectName("accent")
         self.btn_switch.clicked.connect(self.on_switch_model)
@@ -640,10 +659,17 @@ class HarnessWindow(QMainWindow):
         self.note_activity()
         if self.bg and self.bg.isRunning():
             return
-        key = model_manager.DEFAULT_KEY
+        # load whichever model the selector shows, not a hardcoded default.
+        # Switching goes through model_manager.switch(), which evicts the resident
+        # model first and refuses to load while anything still holds the port --
+        # on an 8 GB card two loaded models is an OOM, not a slow start.
+        key = self.combo_model.currentData() or model_manager.DEFAULT_KEY
+        spec = model_manager.MODELS.get(key)
+        if not spec:
+            self.set_status("未知模型: %s" % key)
+            return
         self.btn_switch.setEnabled(False)
-        self.set_status("正在加载 %s（约 10-20 秒）…"
-                        % model_manager.MODELS[key]["label"])
+        self.set_status("正在切换到 %s（Qwen4 首次加载可能几分钟）…" % spec["label"])
 
         def job():
             return model_manager.switch(key)
