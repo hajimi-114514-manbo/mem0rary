@@ -33,3 +33,8 @@ docs/*.jpg
 
 # 工具临时输出
 *_xmind_tree.txt
+
+# Files the agent writes into the repo root while running a task.
+# Qwen4 produced prime_rank.py while answering a test question; it is a run
+# artifact, not source.
+prime_rank.py
