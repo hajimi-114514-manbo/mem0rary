@@ -572,7 +572,8 @@ class TaskWorker(QThread):
                 answer = (msg.get("content") or "").strip()
                 if answer:
                     self.thought.emit(answer)
-                sess.append("assistant", text=answer, step=step, tool_calls=0)
+                # the log write happens once after the loop, where both exits
+                # (plain answer and final_answer tool) converge
                 break
 
             messages.append(msg)
@@ -641,6 +642,18 @@ class TaskWorker(QThread):
                 break
         else:
             answer = "（达到最大步数 %d）" % self.max_steps
+
+        # One write for every exit path.
+        #
+        # The old code only appended here when the model answered directly. A turn
+        # that finished through the final_answer tool broke out of the loop below
+        # and skipped the append entirely, so the log kept the tool cards and lost
+        # the answer: reopening the session showed a question and two tool results.
+        if answer:
+            try:
+                sess.append("assistant", text=answer)
+            except Exception:
+                pass
 
         sess.write_meta(task=self.task[:80], model=model_manager.active_model(), cwd=self.cwd)
         mstore.append_event("**任务**：%s\n\n**结论**：%s" % (self.task, answer), role="agent")
