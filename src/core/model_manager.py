@@ -134,6 +134,18 @@ MODELS = {
             # figures are small either way.
             "-ctk", "q4_0",
             "-ctv", "q4_0",
+            # n-gram speculative decoding.
+            #
+            # Measured over 5 task classes with warmup discarded: 31.6 -> 35.9
+            # tok/s overall. The distribution matters more than the average --
+            # prose loses 5%, code gains 70%, restating gains 33%. Code is the
+            # dominant workload here, so the trade pays.
+            #
+            # Only this variant works: ngram-simple measured -1.8%, ngram-map-k
+            # -2.5%, ngram-cache failed to start.
+            #
+            # Runtime only: no weights change, no effect on output quality.
+            "--spec-type", "ngram-mod",
         ],
     },
     # Qwen4 ships as two files: the main weights and a 10.7 GB n-gram table
