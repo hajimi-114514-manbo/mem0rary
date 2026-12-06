@@ -117,10 +117,24 @@ MODELS = {
         "label": "Bonsai 27B",
         "port": PORT,
         "model": r"D:\scripts\ai\models\Ternary-Bonsai-2.5-27B-PTQ1_0.gguf",
+        # Native context is 262144, but 8K is the ceiling that actually works
+        # here. Measured: 32K brought VRAM to 7,131 MiB used of 8,188 -- 121 MiB
+        # free, and generation stalled. The cache itself was not the problem
+        # (+570 MiB measured); a 27B ternary model plus compute buffers already
+        # occupies ~6.5 GB before any context is allocated.
         "ctx": 8192,
         "vram_gb": 5.58,
         "suitable": "编码代理 / 工具调用",
-        "extra": [],
+        "extra": [
+            # q4_0 rather than q8_0: the entry shipped with an empty extra list and
+            # ran the cache at f16. At 8K the three options cost 0.57 / 0.31 /
+            # 0.16 GB, and VRAM is the binding constraint on this card, so take
+            # the smallest. Only 16 of 64 layers hold KV (full_attention_interval
+            # = 4; the rest are Gated DeltaNet with fixed state), so the absolute
+            # figures are small either way.
+            "-ctk", "q4_0",
+            "-ctv", "q4_0",
+        ],
     },
     # Qwen4 ships as two files: the main weights and a 10.7 GB n-gram table
     # (engram). The engram is offloaded to host memory and read lazily from disk,
