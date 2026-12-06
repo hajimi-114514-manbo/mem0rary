@@ -198,11 +198,16 @@ def port_up(port, timeout=0.4):
 
 
 def active_model():
-    """Key of the resident model, or None."""
-    for key, spec in MODELS.items():
-        if port_up(spec["port"]):
-            return key
-    return None
+    """Key of the resident model, or None.
+
+    Identifies the process rather than the port. Both models share port 8090, so
+    the old port-only test always returned the first entry in MODELS -- "bonsai"
+    -- even when Qwen4 was serving. Callers use this to shape per-model request
+    payloads, so a wrong answer is a wrong request: Qwen4 received Bonsai's
+    thinking fields and rejected them with "Unexpected reasoning effort medium".
+    """
+    # resident_key() is defined further down but resolved at call time.
+    return resident_key()
 
 
 def save_active(key):
