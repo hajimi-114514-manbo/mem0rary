@@ -409,7 +409,10 @@ class HarnessWindow(QMainWindow):
         # two-line rows need explicit height, otherwise Qt clips the second line
         self.session_list.setStyleSheet(
             "QListWidget::item { padding: 8px 12px; }")
-        self.session_list.itemDoubleClicked.connect(self.on_open_session)
+        # Single click, not double. The list is the only route to a
+        # conversation, and a double-click also fires while the user is on their
+        # way to a rename. itemClicked passes the same item argument.
+        self.session_list.itemClicked.connect(self.on_open_session)
         sp.add(self.session_list)
         # refresh lives in the panel header as a round icon; new-session moves
         # down to where the removed apply button was
@@ -1451,7 +1454,7 @@ class HarnessWindow(QMainWindow):
             label = "%s\n%s · %d 事件" % (title, stamp, r["events"])
             item = QListWidgetItem(label)
             item.setData(Qt.ItemDataRole.UserRole, r["id"])
-            item.setToolTip("%s\n%s · %d 事件\n\n双击打开，右键重命名/归档"
+            item.setToolTip("%s\n%s · %d 事件\n\n单击打开，右键重命名/归档"
                             % (r["title"], r["when"], r["events"]))
             if r["archived"]:
                 item.setForeground(QColor(theme.t("text_mute")))
