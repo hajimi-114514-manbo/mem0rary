@@ -376,16 +376,19 @@ class ChatView(QWebEngineView):
         self._live += piece
         if not self._ready:
             return
-        # coalesce: a token can arrive every few ms, and one JS round-trip per
-        # token backs up the bridge. Flushing per frame keeps it smooth.
+
+        # Buffer FIRST, unconditionally. The previous version returned early when
+        # a flush was already queued -- and deltas arrive much faster than the
+        # 30 ms timer, so nearly every delta took that path and never entered the
+        # buffer. _live stayed correct (end_stream re-renders from it), but the
+        # live view silently lost those characters and they blinked back in when
+        # the stream ended.
+        self._pending_piece = getattr(self, "_pending_piece", "") + piece
+
+        # coalesce: one JS round-trip per frame instead of per token
         if getattr(self, "_flush_pending", False):
             return
         self._flush_pending = True
-
-        # Capture the piece now; a later flush must not read a buffer that has
-        # already been folded into a rendered message.
-        buf = getattr(self, "_pending_piece", "")
-        self._pending_piece = buf + piece
 
         gen = self._gen
 
