@@ -48,7 +48,13 @@ def _spawn_kwargs():
     if _STARTUPINFO is not None:
         kw["startupinfo"] = _STARTUPINFO
     return kw
+# Two builds, neither of which runs both models:
+#   prism b12232 -- supports PTQ1_0 ternary, lacks the qwen4 pre-tokenizer
+#   new   b13024 -- supports qwen4, lacks PTQ1_0
+# The per-model bin below is what makes switching work; the module-level BIN is
+# only a fallback for entries that do not set one.
 BIN = r"D:\scripts\ai\llama-prism\llama-server.exe"
+BIN_QWEN4 = r"D:\scripts\ai\llama-new\bin\llama-server.exe"
 LOGS = os.path.join(BASE, "logs")
 STATE_PATH = os.path.join(BASE, "data", "active_model.json")
 
@@ -121,6 +127,8 @@ MODELS = {
         "label": "Qwen4 35B-A3B",
         "port": PORT,
         "model": r"D:\scripts\ai\models\qwen4-35b-a3b\Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf",
+        # b13024 build: the prism binary cannot parse qwen4's vocabulary
+        "bin": BIN_QWEN4,
         "ctx": 8192,
         "vram_gb": 11.06,
         "suitable": "通用 / 长上下文（慢，权重走磁盘）",
@@ -128,6 +136,14 @@ MODELS = {
             "-ot", "per_layer_token_embd=CPU",
             "--load-mode", "mmap",
             "--lazy-mode", "on",
+            # q8_0, not pq2_0m.
+            #
+            # pq2_0m exists only in the PrismML fork. It was verified working on
+            # the prism binary with Bonsai, but this entry launches the b13024
+            # mainline build, which has no such type -- passing it there fails.
+            # Measured, not assumed: the b13024 binary has no pq2_0m symbol.
+            "-ctk", "q8_0",
+            "-ctv", "q8_0",
             "--min-p", "0.01",
             "--presence-penalty", "1.5",
             "--temp", "1.0",
@@ -410,8 +426,11 @@ def load(key=DEFAULT_KEY, ctx=None, timeout=240, wait=True):
     try:
         with open(log, "w", encoding="utf-8") as lf, \
                 open(log + ".err", "w", encoding="utf-8") as ef:
-            subprocess.Popen([BIN] + args, stdout=lf, stderr=ef,
-                             cwd=os.path.dirname(BIN),
+            # per-model binary: neither build runs both models, so the choice
+            # of executable belongs to the model spec rather than being global
+            exe = spec.get("bin") or BIN
+            subprocess.Popen([exe] + args, stdout=lf, stderr=ef,
+                             cwd=os.path.dirname(exe),
                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     except Exception as e:
         return False, ["启动失败: %r" % e]

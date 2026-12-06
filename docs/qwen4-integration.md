@@ -7,18 +7,19 @@
 
 ## 一、当前状态一览
 
-| 项 | 状态 | 说明 |
+| 项 | 状态 | 实测值 |
 |---|---|---|
-| 模型文件下载 | 🔄 进行中 | 23.4 GB，约 39% |
-| `MODELS["qwen4"]` 条目 | ✅ 已加 | 含必需参数 |
-| `start-qwen4.ps1` | ✅ 已写 | 含状态/停止/卸载保护 |
-| 模型互斥 | ✅ 三层保护 | 见第五节 |
-| 按模型记忆隔离 | ✅ 已实现 | 见第六节 |
-| UI 模型选择器 | ✅ 已加 | 下拉框切换 |
-| **实际能否加载** | ❓ **未验证** | |
-| **速度 / 质量** | ❓ **未验证** | |
+| 模型文件 | ✅ 完整 | 21.79 GB（11.06 + 10.73） |
+| 加载 | ✅ 成功 | 不到 20 秒 |
+| 推理 | ✅ 正常 | 中文无乱码 |
+| 速度 | ⚠️ **3.9-4.8 tok/s** | Bonsai 是 27 tok/s |
+| 内存占用 | ⚠️ **6.1 GB** | 系统只剩 0.4 GB |
+| 显存占用 | ⚠️ **7.7 / 8.2 GB** | 几乎占满 |
+| **日常可用性** | ❌ **不可用** | 资源见底 |
 
-**这份文档记录的是设计和防护，不是实测结论。** 凡标 🔄 或 ❓ 的，都还没有数据。
+**结论：技术上跑通了，但当前参数下资源耗尽、速度太慢，不适合日常使用。**
+
+继续调优可以降到"能用"，但代价是更慢。是否值得取决于你是否需要它的长上下文能力。
 
 ---
 
@@ -332,36 +333,146 @@ curl http://127.0.0.1:8090/v1/chat/completions `
 
 ---
 
-## 九、为什么用 `llama-prism` 而不是新编一份
+## 九、两个构建各管一个模型（实测修正）
 
-`D:\scripts\ai\llama-prism`（build 12232, commit f70247610, 2026-11-26）里
-**已经有 Qwen4 实现**：
+原来以为 `llama-prism` 一个构建就够，因为二进制里 grep 得到 `qwen4exp` 字样。
+**这个判断是错的**，实际加载时才发现：
 
 ```
-D:/a/llama.cpp/llama.cpp/src/models/qwen4exp.cpp
-llama_model_qwen4exp
-graph_mtp                        ← MTP 投机解码
-llm_graph_input_qwen4exp_ple     ← PLE = engram
-per_layer_token_embd             ← engram 的 tensor 名
+error loading model vocabulary: unknown pre-tokenizer type: 'qwen4'
 ```
 
-必需参数也都支持：
+架构代码在，分词器不在。两者是分开注册的。
 
-| 参数 | 状态 |
+### 实测对比
+
+| 能力 | `llama-prism` b12232 | `llama-new` b13024 |
+|---|---|---|
+| `dequantize_ptq1_0`（Bonsai 三元） | ✅ | ❌ |
+| `qwen4` pre-tokenizer | ❌ | ✅ |
+| `qwen4exp` 架构 | ✅ | ✅ |
+| `pq2_0m` KV cache | ✅ | ❌ |
+| `per_layer_token_embd`（engram） | ✅ | ✅ |
+
+**没有一个是全能的。**
+
+| 模型 | 用哪个构建 |
 |---|---|
-| `--load-mode` | ✅ |
-| `--lazy-mode` | ✅ |
-| `--override-tensor` | ✅ |
-| `--n-cpu-moe` | ✅ |
+| Bonsai 27B | `D:\scripts\ai\llama-prism\llama-server.exe` |
+| Qwen4 35B-A3B | `D:\scripts\ai\llama-new\bin\llama-server.exe` |
 
-**同时能跑 Bonsai**（实测 pp 329 t/s, tg 27 t/s），所以不需要两份二进制。
+`llama-new` 是 b13024（`1.1.1-dev`，commit `2ed8d0971`），从 GitHub release 下的
+`cudart-llama-bin-win-cuda-13.5-x64.zip`（406 MB，含 CUDA 运行时）。
 
-官方说 Qwen4 支持从 [llama.cpp #33626](https://unsloth.ai/docs/models/qwen4)
-之后的主线开始，而这份构建比那个 PR 更早——说明 PrismML 分支提前合入了。
+### `pq2_0m` 只有 prism 有
+
+这是 PrismML 分叉加的类型，主线没有。所以：
+
+- 用 prism 跑 Bonsai：可以用 `-ctk pq2_0m`
+- 用 new 跑 Qwen4：只能用 `-ctk q8_0` 或更低
+
+### 教训
+
+**grep 二进制里的字符串不等于运行时支持。** `qwen4` 出现多次，但那是
+`qwen4exp.cpp` 里的架构名，不是 tokenizer 注册表。唯一可靠的验证是实际加载。
 
 ---
 
-## 十、如果跑不起来
+## 十、实测记录（2026-12-06）
+
+### 10.1 加载
+
+```
+构建:  b13024 (1.1.1-dev, commit 2ed8d0971)
+模型:  Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf
+耗时:  不到 20 秒（mmap 从 SSD 惰性读取，不是全量载入）
+日志:  model loaded / listening on http://127.0.0.1:8090
+```
+
+比预期快很多。11 GB 权重走 mmap，内核只读真正访问到的页。
+
+### 10.2 推理速度
+
+| 问题 | 耗时 | 输出 token | 速度 |
+|---|---|---|---|
+| 用一句话说明递归 | 8.7 秒 | 34 | 3.9 tok/s |
+| list 和 tuple 的区别 | 35.9 秒 | 172 | 4.8 tok/s |
+
+**对比 Bonsai：27 tok/s。Qwen4 慢 6 倍。**
+
+原因不是模型本身——3B 激活参数理论上更快。瓶颈是**权重在磁盘上**：每个
+token 都要从 SSD 读一部分专家权重，NVMe 随机读成为天花板。
+
+### 10.3 资源占用（这就是它不能日常用的原因）
+
+```
+内存:  6,122 MB  （其中 engram 走主机内存）
+显存:  7,681 / 8,188 MiB  （几乎占满）
+系统内存可用: 0.4 GB
+```
+
+**0.4 GB 意味着开个浏览器就可能 OOM。** 停掉后内存回到 10.1 GB、显存回到 7.4 GB。
+
+### 10.4 参数错误的两个坑
+
+**坑 1：`pq2_0m` 在主线不存在**
+
+b13024 没有这个类型。用在 prism 上验证过的参数套过来会失败。
+
+```
+prism: -ctk pq2_0m  ✅
+new:   -ctk pq2_0m  ❌
+```
+
+**坑 2：关闭思考的参数位置**
+
+```json
+// 错：放进 chat_template_kwargs 会 500
+{"chat_template_kwargs": {"reasoning_effort": "off"}}
+// 服务端报：Conflicting thinking settings
+
+// 对：放顶层
+{"reasoning_effort": "off"}
+```
+
+实测三种都能关掉思考（reasoning=0 字）：
+
+| 写法 | 结果 |
+|---|---|
+| 顶层 `"reasoning_effort": "off"` | ✅ |
+| `"chat_template_kwargs": {"enable_thinking": false}` | ✅ |
+| `"reasoning_budget": 0` | ❌ 仍有 178 字思考，且回答被截断 |
+
+**不关思考的问题**：思考会吃掉 token 预算。第一次测试 120 token 里，
+思考占了 90 多个字，最终回答只输出了「递归」两个字就断了。
+
+### 10.5 中文编码
+
+用 PowerShell 的 `Invoke-RestMethod` 发中文，模型收到的是问号：
+
+```
+模型回复: "I'm only seeing question marks"
+```
+
+PS 5.1 默认不是 UTF-8。用 Python 加 `ensure_ascii=False` + 显式
+`charset=utf-8` 就正常了。**这不是模型问题。**
+
+### 10.6 能否优化到可用
+
+三条路，都能省资源，都更慢：
+
+| 改动 | 省 | 代价 |
+|---|---|---|
+| `--n-cpu-moe 8` | 显存约 2 GB | 速度再降 |
+| `-ngl 30` | 显存 | 大幅变慢 |
+| `-c 2048` | 显存 + 内存 | 上下文减半 |
+
+**我的判断：不值得。** 优化到资源不紧张时，速度大概会掉到 2-3 tok/s，
+而 Bonsai 是 27 tok/s。除非有必须用长上下文的场景，否则 Bonsai 更实用。
+
+---
+
+## 十一、如果跑不起来
 
 按顺序试：
 
@@ -377,7 +488,7 @@ per_layer_token_embd             ← engram 的 tensor 名
 
 ---
 
-## 十一、参考
+## 十二、参考
 
 - [Unsloth Qwen4 指南](https://unsloth.ai/docs/models/qwen4) — 硬件要求、参数、量化对比
 - [Qwen 官方 GitHub](https://github.com/QwenLM/qwen4) — 架构说明

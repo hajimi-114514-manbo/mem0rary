@@ -14,6 +14,17 @@ param(
     [int]$CpuMoe = 0,
     [string]$Model = "D:\scripts\ai\models\qwen4-35b-a3b\Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf",
     [int]$Port = 8090,
+    # KV cache quantisation. pq2_0m is PrismML's ~2-bit cache: at 4096 context it
+    # costs ~0.06 GB instead of f16's 0.5 GB. Verified present in this build
+    # (ggml-cuda.dll exports dequantize_pq2_0m alongside dequantize_ptq1_0) and
+    # accepted by llama-cli.
+    #
+    # The tradeoff is real: a quantised cache means the model reads its own recent
+    # turns less precisely. That is survivable here because injected memory is
+    # re-sent every turn and does not live in the cache -- but on a long
+    # conversation early detail will blur. Drop to q8_0 if answers start
+    # contradicting themselves.
+    [string]$CacheType = "pq2_0m",
     [switch]$Status,
     [switch]$Stop,
     [switch]$NoEvict
@@ -169,6 +180,8 @@ $serverArgs = @(
     '-ngl', '99',
     '-fa', 'on',
     '-c', "$Ctx",
+    '-ctk', $CacheType,
+    '-ctv', $CacheType,
     '--host', '127.0.0.1',
     '--port', "$Port",
     '--alias', 'qwen4',
@@ -191,7 +204,7 @@ if ($CpuMoe -gt 0) {
 
 Write-Host "=== starting Qwen4 ==="
 Write-Host "  model : $([System.IO.Path]::GetFileName($Model))"
-Write-Host "  ctx   : $Ctx"
+Write-Host "  ctx   : $Ctx  (KV cache: $CacheType)"
 Write-Host "  port  : $Port"
 Write-Host "  log   : $log"
 
@@ -225,6 +238,13 @@ if ($ready) {
 
 if ($proc.HasExited) {
     Write-Host "  FAILED: process exited"
+    if ($CacheType -ne "f16") {
+        Write-Host ""
+        Write-Host "  If the log above mentions cache type or quant, retry with a"
+        Write-Host "  conservative cache and the same other settings:"
+        Write-Host "    start-qwen4.ps1 -Ctx $Ctx -CacheType q8_0"
+        Write-Host "    start-qwen4.ps1 -Ctx $Ctx -CacheType f16"
+    }
 } else {
     Write-Host "  TIMEOUT: not ready within 10 minutes (it may still be loading)"
 }
