@@ -365,7 +365,13 @@ class ChatView(QWebEngineView):
                 "d.className='msg';d.id='livewrap';"
                 "d.innerHTML='<div class=\"role\" style=\"color:#c2cad6\">助手</div>'"
                 "+'<pre class=\"live\" id=\"livetext\"></pre>';"
-                "document.body.appendChild(d);"
+                # Append INSIDE #messages, not to <body>. #messages is a child of
+                # body, so a live block appended to body lands AFTER the whole
+                # conversation -- and stays there while later messages are
+                # appended inside #messages, putting the answer below the next
+                # question.
+                "var m=document.getElementById('messages');"
+                "(m||document.body).appendChild(d);"
                 "window.scrollTo(0,document.body.scrollHeight);"
                 "})()")
             self.page().runJavaScript(js)
