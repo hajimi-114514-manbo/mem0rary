@@ -149,10 +149,14 @@ class TaskWorker(QThread):
             "messages": messages,
             "max_tokens": max_tokens,
             "temperature": 0.4,
-            "chat_template_kwargs": model_manager.thinking_payload(),
             "stream": True,
             "stream_options": {"include_usage": True},
         }
+        # Thinking fields differ per model: Bonsai nests them under
+        # chat_template_kwargs, Qwen4 takes a top-level reasoning_effort and
+        # rejects the value "medium" outright. thinking_payload() returns the
+        # right fragment for the active model, so merge rather than assign.
+        payload.update(model_manager.thinking_payload())
         payload["tools"] = tool_registry.schemas()
         data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         req = urllib.request.Request(

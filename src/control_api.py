@@ -179,9 +179,11 @@ def do_task(job):
             "messages": messages,
             "max_tokens": 700,
             "temperature": 0.4,
-            "chat_template_kwargs": model_manager.thinking_payload(),
             "tools": tool_registry.schemas(),
         }
+        # model-shaped thinking fields: Bonsai nests them, Qwen4 wants a
+        # top-level reasoning_effort and rejects "medium"
+        payload.update(model_manager.thinking_payload())
         data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         req = urllib.request.Request(base + "/chat/completions", data=data,
                                      headers={"Content-Type": "application/json; charset=utf-8"})

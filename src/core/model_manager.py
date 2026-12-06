@@ -87,11 +87,16 @@ PORT = int(os.environ.get("BONSAI_PORT", "8090"))
 # immediately" for every request, which silently overrides a client that asks for
 # thinking. It must stay -1 (unrestricted) so the per-request
 # chat_template_kwargs.enable_thinking flag is actually the thing in control.
+# Harness-level modes. "effort" here is the Bonsai value; Qwen4 does not accept
+# "medium" at all, so qwen_effort carries the nearest legal value for that model.
 REASONING_MODES = {
-    "off":    {"effort": "medium", "enable_thinking": False},
-    "medium": {"effort": "medium", "enable_thinking": True},
-    "xhigh":  {"effort": "xhigh",  "enable_thinking": True},
+    "off":    {"effort": "medium", "enable_thinking": False, "qwen_effort": "off"},
+    "medium": {"effort": "medium", "enable_thinking": True,  "qwen_effort": "high"},
+    "xhigh":  {"effort": "xhigh",  "enable_thinking": True,  "qwen_effort": "xhigh"},
 }
+
+# Qwen4's template raises on anything outside this set (verified against b13024).
+QWEN_EFFORTS = ("off", "low", "high", "xhigh")
 REASONING_MODE = os.environ.get("BONSAI_REASONING_MODE", "off")
 if REASONING_MODE not in REASONING_MODES:
     REASONING_MODE = "off"
@@ -545,22 +550,38 @@ def status():
     return {"active": active, "models": rows, "vram_used_mib": _vram_used_mib()}
 
 
-def thinking_payload():
-    """chat_template_kwargs for the current mode.
+def thinking_payload(model_key=None):
+    """Per-request thinking fields, shaped for the model that will receive them.
 
-    The server-level --reasoning-effort only sets the template default; the
-    per-request flag is what actually suppresses the trace. Callers should merge
-    this into their payload so UI changes take effect without a restart.
+    Returns a dict to be merged into the chat-completions payload.
+
+    Bonsai:  {"chat_template_kwargs": {"enable_thinking": bool, "reasoning_effort": str}}
+    Qwen4:   {"reasoning_effort": "off" | "low" | "high" | "xhigh"}
+
+    The split is not cosmetic. Qwen4's template raises "Unexpected reasoning
+    effort medium" for the harness's default mode, and rejects
+    enable_thinking+reasoning_effort when they disagree. Sending the Bonsai shape
+    to Qwen4 produced an HTTP 500 that looked like a server fault.
     """
     mode = load_settings().get("reasoning_mode", REASONING_MODE)
     spec = REASONING_MODES.get(mode, REASONING_MODES["off"])
+
+    key = model_key or active_model() or DEFAULT_KEY
+
+    if key == "qwen4":
+        effort = spec.get("qwen_effort", "off")
+        if effort not in QWEN_EFFORTS:
+            effort = "off"
+        # top-level only: the template wants one field, and it must be a legal
+        # value. enable_thinking would conflict when effort is "off".
+        return {"reasoning_effort": effort}
+
     kw = {"enable_thinking": spec["enable_thinking"]}
-    # reasoning_effort is also accepted per-request inside chat_template_kwargs,
-    # which is what distinguishes medium from xhigh without a server restart
-    # (the CLI flag only sets the template default).
+    # reasoning_effort inside chat_template_kwargs is what distinguishes medium
+    # from xhigh per request (the CLI flag only sets the template default).
     if spec["enable_thinking"]:
         kw["reasoning_effort"] = spec["effort"]
-    return kw
+    return {"chat_template_kwargs": kw}
 
 
 SETTINGS_PATH = os.path.join(BASE, "data", "settings.json")

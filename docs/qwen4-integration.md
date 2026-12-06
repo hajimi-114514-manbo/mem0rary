@@ -440,27 +440,40 @@ prism: -ctk pq2_0m  ✅
 new:   -ctk pq2_0m  ❌
 ```
 
-**坑 2：关闭思考的参数位置**
+**坑 2：`reasoning_effort` 的合法值和位置**
+
+Qwen4 的 chat template 只认四个值，实测（b13024）：
+
+| 值 | 结果 |
+|---|---|
+| `off` | ✅ reasoning=0 字 |
+| `low` | ✅ 69 字 |
+| `high` | ✅ 85 字 |
+| `xhigh` | ✅ 90 字 |
+| **`medium`** | ❌ **400/500「Unexpected reasoning effort」** |
+| `minimal` | ❌ 同上 |
+
+**`medium` 不在合法集里。** 而 harness 的默认模式名就叫 `medium`。
+
+而且字段位置也必须是顶层：
 
 ```json
-// 错：放进 chat_template_kwargs 会 500
+// 错：放进 chat_template_kwargs
 {"chat_template_kwargs": {"reasoning_effort": "off"}}
 // 服务端报：Conflicting thinking settings
 
-// 对：放顶层
+// 对：顶层
 {"reasoning_effort": "off"}
 ```
 
-实测三种都能关掉思考（reasoning=0 字）：
+`reasoning_budget: 0` 无效（仍有 178 字思考，且回答被截断）。
 
-| 写法 | 结果 |
-|---|---|
-| 顶层 `"reasoning_effort": "off"` | ✅ |
-| `"chat_template_kwargs": {"enable_thinking": false}` | ✅ |
-| `"reasoning_budget": 0` | ❌ 仍有 178 字思考，且回答被截断 |
+**这是一个真实的 UI 缺陷，已经修了**（见 10.10）。
 
-**不关思考的问题**：思考会吃掉 token 预算。第一次测试 120 token 里，
-思考占了 90 多个字，最终回答只输出了「递归」两个字就断了。
+**不关思考的问题**：思考会吃掉 token 预算。120 token 里思考占 90 多字，
+最终回答只输出了「递归」两个字就断了。用 `xhigh` 时更明显——732 字思考
+把 200 token 全部耗尽，回答是空的。
+
 
 ### 10.5 中文编码
 
@@ -571,6 +584,50 @@ PS 5.1 默认不是 UTF-8。用 Python 加 `ensure_ascii=False` + 显式
 | 专心写代码，不跑别的 | Qwen4 可用，速度接近 Bonsai |
 | 同时开浏览器/木偶 | 用 Bonsai，或者接受换页带来的偶发停顿 |
 | 需要长上下文 | Qwen4，但别同时跑重程序 |
+
+
+### 10.10 UI 曾对 Qwen4 完全不可用
+
+`thinking_payload()` 原来无条件返回：
+
+```python
+{"enable_thinking": True, "reasoning_effort": "medium"}
+```
+
+调用方一律塞进 `chat_template_kwargs`。切到 Qwen4 后**每一条消息都 500**：
+
+```
+Jinja Exception: Unexpected reasoning effort medium
+```
+
+这个错误从模板里抛出来，读起来像服务端崩溃，实际是参数不合法。
+
+修复方式：`thinking_payload()` 改为按模型返回**完整片段**，调用方用
+`payload.update(...)` 合并而不是赋值。
+
+| 模型 | 返回 |
+|---|---|
+| Bonsai | `{"chat_template_kwargs": {"enable_thinking": bool, "reasoning_effort": str}}` |
+| Qwen4 | `{"reasoning_effort": "off" \| "low" \| "high" \| "xhigh"}` |
+
+模式映射：
+
+| harness 模式 | Bonsai effort | Qwen4 effort |
+|---|---|---|
+| `off` | 不传 | `off` |
+| `medium` | `medium` | **`high`**（`medium` 不合法） |
+| `xhigh` | `xhigh` | `xhigh` |
+
+三个调用点（`worker.py`、`control_api.py`、`harness.py`）都已改为 `update`。
+
+端到端验证：
+
+```
+✅ 模式 off     reasoning=0 字    正常回答
+✅ 模式 medium  reasoning=263 字  正常回答
+✅ 模式 xhigh   reasoning=732 字  回答被预算截断（预期行为）
+```
+
 
 ---
 

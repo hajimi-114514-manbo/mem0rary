@@ -73,8 +73,10 @@ def call_model(messages, tools=None, max_tokens=700):
         "max_tokens": max_tokens,
         "temperature": 0.4,
         # the thinking trace consumes the entire output budget before any answer
-        "chat_template_kwargs": model_manager.thinking_payload(),
     }
+    # model-shaped thinking fields: Bonsai nests them under chat_template_kwargs,
+    # Qwen4 takes a top-level reasoning_effort whose legal set excludes "medium"
+    payload.update(model_manager.thinking_payload())
     if tools:
         payload["tools"] = tools
     data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
