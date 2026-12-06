@@ -1,11 +1,17 @@
 # model_manager.py - start/stop the single local model
 #
-# Scope note: this harness runs exactly one model, Bonsai 27B. Vision and
-# coding models were removed on 2026-12-04 because loading them alongside or
-# instead of Bonsai proved unreliable on an 8 GB card -- each switch was an
-# evict-then-load cycle fighting for the same VRAM, and the window would sit
-# through multi-second stalls. A single hard-coded model removes the whole class
-# of problem.
+# Scope note: several models are defined in MODELS, but only ONE may be resident.
+#
+# Vision and the separate coding models were removed on 2026-12-04 because loading
+# them alongside or instead of the chat model proved unreliable on an 8 GB card --
+# each switch was an evict-then-load cycle fighting for the same VRAM, and the
+# window sat through multi-second stalls.
+#
+# That constraint did not go away when Qwen4 was added; it became the reason the
+# eviction path is fussy. Two models resident means an OOM, not a slowdown, so
+# switch() refuses to load while anything still holds the port and unload_all()
+# scans by process name as well as by port. OCR is unaffected: it is RapidOCR on
+# onnxruntime, CPU only, and never goes through this module.
 #
 # Why PrismML's llama.cpp is required:
 #   Bonsai's PTQ1_0 is a PrismML-private ternary quantization. Ollama cannot load

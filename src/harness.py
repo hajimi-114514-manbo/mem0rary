@@ -342,8 +342,12 @@ def main():
 
     args = ap.parse_args()
 
-    # vision runs on Ollama and evicts Bonsai, so it must NOT require the chat
-    # server to be up; status and vision are the two commands that work without it
+    # Commands that must work without a resident model.
+    #
+    # The vision command is gone (removed 2026-12-04); OCR is now local RapidOCR and
+    # does not need a chat server. status and memory remain model-free so the
+    # harness is usable while nothing is loaded -- which matters more now that
+    # switching models can take minutes.
     needs_chat = args.func in (cmd_ask, cmd_chat)
     if needs_chat and not server_alive():
         print("模型服务不可达：%s" % server_url(), file=sys.stderr)

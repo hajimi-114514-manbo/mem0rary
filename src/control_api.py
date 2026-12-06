@@ -20,7 +20,7 @@
 #   POST /models/switch {key}    evict then load  -> job
 #   POST /models/unload          free all VRAM    -> job
 #   POST /task {task,cwd?}       run the agent    -> job
-#   POST /vision {path,prompt?}  describe image   -> job
+#   (POST /vision was removed with the vision model on 2026-12-04)
 #   POST /dream {force?}         consolidate     -> job
 #   GET  /jobs                   all jobs
 #   GET  /jobs/{id}              one job + result

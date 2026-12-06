@@ -1898,7 +1898,191 @@ Profile 显示 `_io.open` 占写入时间的 **64%**，平均 **9.3 ms/次**，�
 
 ---
 
-## 二十一、如果要改，先看这些
+## 二十一、多模型与记忆隔离（2026-12-06）
+
+### 21.1 为什么要按模型分开
+
+原来只有一个模型，记忆是全局的。加了 Qwen4 之后，两个理由让共享变成错误：
+
+**1. dream 是模型驱动的**
+
+dream 读事件、抽决策——这一步的质量取决于模型。一个 4-bit 量化模型读错
+一张表，会写下 27B 模型绝不会写的决策，然后**下一个 Bonsai 会话把它当作
+既定背景**。记忆层就被"最后一次运行的模型"污染了，而且没有痕迹。
+
+**2. 预算根本不同**
+
+```
+Bonsai  6K 规划，1800 token 检索，组块 3 个
+Qwen4   1M 原生上下文
+```
+
+同一套组块大小不可能同时服务好两者。按一个调，另一个必然次优。
+
+### 21.2 已经存在但没人用的字段
+
+`data/sessions/<id>.meta.json` 从一开始就记录着：
+
+```json
+{"session_id": "...", "model": "bonsai", "created": "...", "cwd": "..."}
+```
+
+**没有任何代码读 `model` 这个字段。** 它一直是死的。
+
+所以这次不需要发明新概念，只需要让已有数据生效。
+
+### 21.3 布局
+
+```
+data/memory/
+  sessions/
+    bonsai/<id>/        按模型分区（新会话）
+    qwen4/<id>/
+    <id>/               旧会话，仍可访问
+  global/               故意共享
+  key_aliases.json
+  pressure.json
+```
+
+`model_scope.py` 提供路径约定和解析：
+
+| 函数 | 用途 |
+|---|---|
+| `model_key(id)` | 归一化模型标识，防路径逃逸 |
+| `session_dir_for(model, sid)` | 分区路径 |
+| `legacy_session_dir(sid)` | 分区前的路径 |
+| `resolve_session_dir(sid, model, meta_model)` | 先查分区再查 legacy |
+| `ensure_session_dir(model, sid)` | 创建新分区树 |
+
+### 21.4 Global 为什么故意共享
+
+「用中文回答」「简洁」描述的是**用户**，不是模型权重。
+
+分区它会让你每次切换模型都得重教一遍偏好。这个代价比"少量跨模型污染"大得多。
+
+真正需要隔离的是**模型产出的东西**——决策、事实、事件流、dream 游标。
+偏好不是模型产出的，是人给的。
+
+### 21.5 一个真实的 bug：路径函数不能读全局状态
+
+第一版 `session_dir()` 在找不到 meta 时回退到 `model_manager.active_model()`：
+
+```python
+# 错误做法
+if not meta_model:
+    return model_manager.active_model() or "bonsai"
+```
+
+看起来合理，实际上让一个**纯路径函数依赖了全局可变状态**：
+
+```
+同一个 session
+  切换模型前  →  sessions/<id>
+  切换模型后  →  sessions/<模型>/<id>
+```
+
+同一个调用返回不同目录。这是 bug，即使没有测试报错。
+
+而且它还**静默重定向**了所有没有 meta 的会话——测试 fixture、刚创建还没写
+meta 的会话——把数据塞进调用方永远不会去读的分区。
+
+三个测试套件同时失败（scope / invariants / global），才定位到这个问题。
+
+修正后的规则：
+
+| 情况 | 行为 |
+|---|---|
+| meta 有 model | 分区，用那个模型的树 |
+| 显式传入 model | 分区 |
+| 两者都没有 | **legacy 路径，不变** |
+
+**绝不猜测。** 猜错的话，数据会进一个没人读的目录。
+
+### 21.6 模型互斥：三层保护
+
+8 GB 卡上同时跑两个模型不是变慢，是 OOM。
+
+| 层 | 机制 | 防的是什么 |
+|---|---|---|
+| 1 | `unload_all()` 按端口扫描 | 已知端口的模型 |
+| 2 | `unload_all()` 按进程名兜底 | 手动启动、不在 `MODELS` 里的服务 |
+| 3 | `switch()` 加载前检查端口 | 卸载失败后仍在占用的情况 |
+
+第 3 层是最关键的——**宁可加载失败，也不能两个同时跑**：
+
+```python
+if port_listening(spec["port"]):
+    owner = <查进程名>
+    lines.append("端口 %d 仍被 %s 占用，拒绝加载" % (port, owner))
+    return False, lines
+```
+
+实测：
+
+```
+端口被 python.exe 占用
+→ switch 返回 False
+→ 提示「端口 8090 被非 llama-server 进程占用：python.exe (PID 23360)。不会动它。」
+```
+
+如果没有第 3 层，`load()` 会发现端口已开，返回 `True` 和「已经在运行」——
+**你在跟错误的模型对话，而 UI 显示切换成功。**
+
+### 21.7 Qwen4 的接入参数
+
+`start-qwen4.ps1` 和 `MODELS["qwen4"]` 里用的是 Unsloth 标注为**必需**的参数：
+
+```
+--load-mode mmap                     权重走磁盘
+--lazy-mode on                       惰性读取
+-ot per_layer_token_embd=CPU         engram 10.7 GB 留内存
+--min-p 0.01 --presence-penalty 1.5  防低比特量化循环
+```
+
+**刻意不加 `--mlock`**：
+
+```
+mlock: force system to keep model in RAM rather than swapping
+```
+
+锁内存会把「启动慢」变成「直接 OOM」，还抵消了 mmap 的意义。
+
+### 21.8 官方的磁盘卸载依据
+
+Qwen4 官方 README 原文：
+
+> **N-gram Embedding**: the embedding table can be **offloaded to host memory**
+> and **overlapped with model computation through asynchronous prefetching**
+
+Unsloth 的 llama.cpp 章节：
+
+> `--load-mode mmap --lazy-mode on -ot per_layer_token_embd=CPU` **reads the
+> engram from SSD on demand**
+
+所以「engram 放磁盘」是设计目标，不是权宜之计。10.73 GB 的 engram 文件
+本来就不该进显存。
+
+### 21.9 OCR 不参与互斥
+
+ocr 用 RapidOCR + onnxruntime，**纯本地 CPU**，不占显存，不走 `model_manager`。
+
+`vision` 模型在 2026-12-04 已移除。代码里还有几处历史注释，容易让人误以为
+要参与互斥，已在本次一并修正。
+
+### 21.10 尚未验证
+
+| 项 | 状态 |
+|---|---|
+| Qwen4 实际能否加载 | **未测**（下载中，23.4 GB） |
+| Qwen4 在 8 GB 卡上的速度 | **未测** |
+| 8 GB 显存 + 4 GB 可用内存是否够 | **未测**，可能要靠 `--n-cpu-moe` |
+| 两个模型的回答质量对比 | **未测** |
+
+**这一节记录的是设计和防护，不是实测结论。** 等下载完才能真正验证。
+
+---
+
+## 二十二、如果要改，先看这些
 
 ### 改检索维度
 
