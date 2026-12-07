@@ -1800,6 +1800,32 @@ class HarnessWindow(QMainWindow):
             self.set_status("完成")
         elif state == "failed":
             self.set_status("失败")
+
+        # Append the request's measurements to the status line.
+        #
+        # The review's point was that without these numbers the optimisation
+        # direction is guesswork: you cannot tell a slow model from a slow
+        # injection. Showing them where the eye already is costs nothing.
+        try:
+            import perfmon
+            rec = getattr(self.worker, "_last_perf", None)
+            if rec:
+                parts = []
+                if rec.get("decode_tok_per_sec"):
+                    parts.append("%.1f tok/s" % rec["decode_tok_per_sec"])
+                if rec.get("ttft_ms") is not None:
+                    parts.append("首字 %.1fs" % (rec["ttft_ms"] / 1000.0))
+                if rec.get("memory_tokens"):
+                    parts.append("记忆 %d/%d" % (rec["memory_tokens"],
+                                                 rec.get("prompt_tokens") or 0))
+                if rec.get("retrieval_ms"):
+                    parts.append("检索 %.0fms" % rec["retrieval_ms"])
+                if parts:
+                    self.set_status(self.statusBar().currentMessage().split(" · ")[0]
+                                    + " · " + " · ".join(parts))
+        except Exception:
+            pass
+
         self.refresh_lists()
 
     def on_task_failed(self, err):

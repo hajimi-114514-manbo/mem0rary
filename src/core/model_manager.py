@@ -136,13 +136,29 @@ MODELS = {
             "-ctv", "q4_0",
             # n-gram speculative decoding.
             #
-            # Measured over 5 task classes with warmup discarded: 31.6 -> 35.9
-            # tok/s overall. The distribution matters more than the average --
-            # prose loses 5%, code gains 70%, restating gains 33%. Code is the
-            # dominant workload here, so the trade pays.
+            # Measured properly (alternating base/mod/base/mod, same prompts,
+            # warmup discarded): 32.8 -> 33.9 tok/s overall, +3.3%.
             #
-            # Only this variant works: ngram-simple measured -1.8%, ngram-map-k
-            # -2.5%, ngram-cache failed to start.
+            # The first measurement claimed +13.7% with code at +70%, and that
+            # number sat in this comment for weeks. It was wrong: the two runs
+            # produced DIFFERENT OUTPUT -- the flagged run happened to emit 314
+            # tokens of repetitive code against 228 for the baseline. n-gram hit
+            # rate depends on how repetitive the output is, so that comparison
+            # measured what the model chose to say, not whether the flag is faster.
+            #
+            # The corrected per-class picture is much less flattering:
+            #   prose  33.1 -> 32.8  -0.7%
+            #   code   33.2 -> 33.2  +0.2%
+            #   repeat 31.7 -> 36.5  +15.5%   <- the only real gain
+            #   list   33.2 -> 32.8  -1.2%
+            #
+            # So this is a win for repetitive output and noise everywhere else.
+            # It stays enabled because it costs nothing when it does not hit, but
+            # do not expect a general speedup -- only "repeat fixed format" tasks
+            # benefit.
+            #
+            # Only this variant works: ngram-simple -1.8%, ngram-map-k -2.5%,
+            # ngram-cache failed to start.
             #
             # Runtime only: no weights change, no effect on output quality.
             "--spec-type", "ngram-mod",

@@ -3,6 +3,7 @@
 # Qt requires that no widget be touched outside the GUI thread. The agent loop
 # takes seconds to minutes, so it runs in a QThread and reports back through
 # signals. Cancellation is cooperative: the thread checks a flag between steps.
+import time
 import urllib.error
 import json
 import threading
@@ -26,7 +27,8 @@ import narrative as nv_mod
 import write_guard as wg_mod
 import reader as reader_mod   # noqa: E402
 import tool_registry            # noqa: E402
-import model_manager            # noqa: E402
+import model_manager
+import perfmon            # noqa: E402
 import profiles as profl        # noqa: E402
 
 
@@ -129,7 +131,8 @@ class TaskWorker(QThread):
                 ev.set()
 
     # --- helpers
-    def _call_model(self, messages, model_index, max_tokens=700):
+    def _call_model(self, messages, model_index, max_tokens=700,
+                    memory_tokens=None, retrieval_ms=None):
         """Stream one completion, reassembling it into the non-stream shape.
 
         Streaming matters for perceived latency: without it the window sits
@@ -163,6 +166,13 @@ class TaskWorker(QThread):
             base + "/chat/completions", data=data,
             headers={"Content-Type": "application/json; charset=utf-8",
                      "Accept": "text/event-stream"})
+
+        timer = perfmon.RequestTimer(
+            memory_tokens=memory_tokens,
+            retrieval_ms=retrieval_ms,
+            session_id=getattr(self, "session_id", None),
+            profile=getattr(self, "profile", None),
+        )
 
         content_parts = []
         reasoning_parts = []
@@ -202,6 +212,15 @@ class TaskWorker(QThread):
 
                 if chunk.get("usage"):
                     usage = chunk["usage"]
+
+                # stamp the first visible token for TTFT
+                if chunk.get("choices"):
+                    for _c in chunk["choices"]:
+                        _d = _c.get("delta") or {}
+                        if (_d.get("content") or _d.get("reasoning_content")
+                                or _d.get("tool_calls")):
+                            timer.mark_first_token()
+                            break
 
                 choice = (chunk.get("choices") or [{}])[0]
                 if choice.get("finish_reason"):
@@ -250,6 +269,10 @@ class TaskWorker(QThread):
                               "arguments": calls[i]["arguments"]}}
                 for i in sorted(calls) if calls[i]["name"]
             ]
+
+        # record this request before returning; a logging failure must never
+        # break the request itself, so RequestTimer swallows its own errors
+        self._last_perf = timer.finish(usage)
 
         resp = {"choices": [{"index": 0, "message": message,
                              "finish_reason": finish}],
@@ -506,6 +529,7 @@ class TaskWorker(QThread):
 
         # Read Session + Global. Session rows are more specific so they win ties;
         # a Global preference never outranks a concrete current-task instruction.
+        _retrieval_t0 = time.perf_counter()
         chunks = mstore.build_scoped_chunks(
             self.task, session_id=sid, include_global=True,
             max_roots=prof["chunk_roots"])
@@ -518,6 +542,12 @@ class TaskWorker(QThread):
         # injected. The end-to-end test exposed this -- six cases passed while
         # the language preference was never retrieved once.
         pref_lines, pref_tokens = mstore.always_on_preferences(session_id=sid)
+        # how much of the prompt the memory layer is responsible for -- the
+        # review singled this out because without it you cannot tell whether
+        # a slow request is the model or the injection
+        _retrieval_ms = (time.perf_counter() - _retrieval_t0) * 1000.0
+        _memory_tokens = mstore.estimate_tokens(
+            "\n".join(snippets) + "\n".join(pref_lines or []))
         self._injected_ids = [i for c in chunks for i in c["ids"] if i.startswith("D-")]
 
         system_parts = [
@@ -564,7 +594,10 @@ class TaskWorker(QThread):
 
             self.status.emit("第 %d 步：等待模型…" % step)
             self._enforce_window(messages)
-            resp = self._call_model(messages, step)
+            resp = self._call_model(
+                messages, step,
+                memory_tokens=_memory_tokens,
+                retrieval_ms=_retrieval_ms)
             msg = resp["choices"][0]["message"]
             calls = msg.get("tool_calls") or []
 
