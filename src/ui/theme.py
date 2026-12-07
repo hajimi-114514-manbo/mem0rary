@@ -141,7 +141,12 @@ QWidget {{
     font-size: 13px;
     font-weight: 400;
 }}
-QMainWindow, QDialog {{ background-color: {window_bg}; }}
+QMainWindow {{ background-color: {window_bg}; }}
+/* A dialog gets its own surface: it has no backdrop widget behind it, so the
+   transparent window_bg that works for the main window resolves to plain black
+   here. panel_bg is the lightest of the three surfaces and reads as a panel
+   rather than a hole. */
+QDialog {{ background-color: {panel_bg}; }}
 
 QFrame#panel {{
     /* semi-transparent so the frosted backdrop reads through; 0.72 keeps body

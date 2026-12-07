@@ -684,6 +684,11 @@ class HarnessWindow(QMainWindow):
         self._kick_snapshot()
 
     def _kick_snapshot(self):
+        # Do not start a refresh while the window is closing: model_manager.status()
+        # costs ~1.7 s here (PowerShell spawn + a port probe that times out when no
+        # model is loaded), and a refresh begun during shutdown would just delay it.
+        if getattr(self, "_closing", False):
+            return
         if self._snap_worker and self._snap_worker.isRunning():
             return
         self._snap_worker = BgWorker(model_manager.publish_snapshot, self)
@@ -2138,16 +2143,37 @@ class HarnessWindow(QMainWindow):
             self._resize_debounce.start(150)
 
     def closeEvent(self, e):
+        self._closing = True
         if self._snap_timer:
             self._snap_timer.stop()
         if getattr(self, "_watcher", None) is not None:
             self._watcher.stop()
             self._watcher = None
-        for th in (self.worker, self.bg, self._snap_worker):
+        # Ask everything to stop, then wait only for the threads whose work
+        # actually matters.
+        #
+        # The snapshot worker was the reason closing felt like ~1 s. It runs
+        # model_manager.status(), which on this machine costs 1.7 s by itself:
+        # find_listener_pid spawns PowerShell (1.2 s) and port_up waits out a
+        # connection timeout (0.4 s) when no model is loaded. None of that is
+        # cancellable -- it is a blocking subprocess -- so waiting for it just
+        # stalls the window for a query nobody will read.
+        #
+        # The task worker and background worker DO get waited on: they may be
+        # mid-write to the session or memory files, and dropping them on exit is
+        # how you get a half-written JSON.
+        for th in (self.worker, self.bg):
             if th and th.isRunning():
                 if hasattr(th, "cancel"):
                     th.cancel()
                 th.wait(3000)
+
+        snap = self._snap_worker
+        if snap and snap.isRunning():
+            # give it a short grace period in case it is nearly done, then let
+            # the process exit take it down -- it holds no user data
+            snap.wait(150)
+
         super().closeEvent(e)
 
 
