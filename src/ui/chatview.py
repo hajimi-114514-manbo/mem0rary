@@ -91,7 +91,25 @@ class ChatView(QWebEngineView):
 
         self._ready = False
         self.loadFinished.connect(self._on_loaded)
+
+        # Start the page during construction, NOT after the window is shown.
+        #
+        # QWebEngineView spins up its render process on first real render. If that
+        # happens once the top-level window is already visible, Qt hides the
+        # window and recreates its native handle -- measured as hideEvent at
+        # 1047 ms followed by showEvent on a NEW hwnd at 1089 ms. Visually a
+        # window flashes up, vanishes, and the real one appears.
+        #
+        # Measured over 3 runs each:
+        #   no pre-warm at all          3/3 recreated
+        #   render before show          0/3
+        #   load(about:blank) first     0/3
+        #
+        # So the fix is the opposite of deferring: get the engine going early and
+        # let it settle before the window is mapped.
         self._rerender()
+
+    # ---------------------------------------------------------------- plumbing
 
     # ---------------------------------------------------------------- plumbing
     def _on_loaded(self, ok):

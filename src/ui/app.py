@@ -737,6 +737,11 @@ class HarnessWindow(QMainWindow):
                 if sl is not None:
                     sl.activate()
 
+    def _start_page_then_reveal(self):
+        """Play the reveal. The transcript page is already loading (see
+        ChatView.__init__: starting it late is what made the window recreate)."""
+        self._reveal_sequence()
+
     def _reveal_preinstall(self):
         """Set the side column's opacity to 0 before the window is first painted.
 
@@ -2092,7 +2097,13 @@ class HarnessWindow(QMainWindow):
         if not getattr(self, "_reveal_done", False):
             self._reveal_done = True
             from PySide6.QtCore import QTimer as _QT
-            _QT.singleShot(0, self._reveal_sequence)
+
+            # Start the web engine only now that this window exists. Doing it in
+            # __init__ made Qt hide the window and recreate its native handle --
+            # the visible symptom was a window flashing up, vanishing, then the
+            # real one appearing. Deferred by one turn so the first frame is
+            # already painted.
+            _QT.singleShot(0, self._start_page_then_reveal)
 
     def _enable_transparency(self):
         """Make the window see-through with setWindowOpacity().

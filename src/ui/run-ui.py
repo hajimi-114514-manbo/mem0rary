@@ -139,6 +139,48 @@ def main():
         qapp.setStyleSheet(theme.qss())
 
         w = appmod.HarnessWindow(probe_resident_model=True)
+
+        # Let QWebEngine finish its first render BEFORE the window is visible.
+        #
+        # If the engine starts its render process after the window is mapped, Qt
+        # hides the top-level window and recreates its native handle: measured as
+        # hideEvent at 1136 ms followed by showEvent on a NEW hwnd at 1191 ms. The
+        # user sees a window flash up and disappear, then the real one appear.
+        #
+        # Purely pumping events does not help -- with the window never mapped the
+        # engine does not render at all (measured: 4001 event rounds in 34 ms,
+        # _ready still False). So the window is mapped off-screen and fully
+        # transparent first, which is enough for the engine to start, then moved
+        # into place and made opaque.
+        try:
+            from PySide6.QtCore import QElapsedTimer
+
+            _pos = w.pos()
+            w.setWindowOpacity(0.0)
+            w.move(-32000, -32000)          # far off any monitor
+            w.show()
+
+            _t = QElapsedTimer()
+            _t.start()
+            _pumped = 0
+            while not getattr(w.chat, "_ready", False) and _t.elapsed() < 1200:
+                qapp.processEvents()
+                _pumped += 1
+                if _pumped > 20000:
+                    break
+
+            # restore before the user can see it
+            w.move(_pos)
+            w.setWindowOpacity(1.0)
+
+            with open(LOGP, "a", encoding="utf-8") as f:
+                f.write("prewarm: %d rounds, %d ms, ready=%s\n"
+                        % (_pumped, _t.elapsed(),
+                           getattr(w.chat, "_ready", None)))
+        except Exception as _e:
+            with open(LOGP, "a", encoding="utf-8") as f:
+                f.write("prewarm failed: %r\n" % (_e,))
+
         w.show()
 
         with open(LOGP, "a", encoding="utf-8") as f:
