@@ -31,7 +31,8 @@ DOCS = os.path.join(ROOT, "docs")
 
 # which modules to look in, in order. A name is resolved from the first module
 # that defines it.
-SOURCES = ["memory_store", "strength", "hints", "profiles", "windowchrome"]
+SOURCES = ["memory_store", "strength", "hints", "profiles", "windowchrome",
+           "steps", "tool_registry", "everything"]
 
 
 def load_sources():

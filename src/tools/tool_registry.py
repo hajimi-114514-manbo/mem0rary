@@ -410,6 +410,18 @@ def _find_files(args, ctx):
     return es.find_files(args, ctx)
 
 
+# A long command is the single most reliable predictor of a JSON tool-call
+# failure. The model has to serialise the whole thing into one JSON string, and
+# Python code contains quotes, backslashes and newlines that must survive two
+# layers of escaping. When it gets that wrong the SERVER rejects the call before
+# the client ever sees it (nlohmann/json parse_error, HTTP 500), so no
+# client-side repair can run -- the turn is simply lost.
+#
+# 400 characters is roughly where a command stops being a one-liner with two
+# quoted paths and starts needing a heredoc or a multi-line script.
+CMD_SOFT_LIMIT = 400
+
+
 def _run_cmd(args, ctx):
     cmd = (args.get("cmd") or "").strip()
     if not cmd:

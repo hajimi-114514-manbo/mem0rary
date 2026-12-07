@@ -107,7 +107,8 @@ prompt=3000 (37%) → design 组块2→3  轮数2→4
 | 项 | 占用 |
 |---|---|
 | 系统提示词 | ~180 token |
-| 工具定义（4 个 schema） | ~250 token（876 字符） |
+| 工具定义（8 个常驻 schema） | ~893 token |
+| 工具目录（可展开组） | ~99 token |
 | 状态卡 | ~67 token |
 | 检索组块（3 个） | ~41 token |
 | **输入小计** | **~540 token** |
@@ -852,18 +853,18 @@ split_blocks(text, chars=1500)
 
 ## 九、调用点
 
-三处组装系统提示词，**但只有 GUI 那条走完了全部机制**：
+三处组装系统提示词。**记忆读取的接口仍然不统一，但缺口比 Memory 2.1 时小了。**
 
-| 文件 | 场景 | 用的接口 |
-|---|---|---|
-| `src/ui/worker.py` | GUI 发任务 | `build_scoped_chunks` + `always_on_preferences` |
-| `src/harness.py` | CLI 模式 | `build_chunks`（单作用域） |
-| `src/control_api.py` | HTTP `/task` | `build_chunks`（单作用域） |
+| 文件 | 场景 | 记忆接口 | 工具参数修复 |
+|---|---|---|---|
+| `src/ui/worker.py` | GUI 发任务 | `build_scoped_chunks` + `always_on_preferences` | ✅ 共享 |
+| `src/control_api.py` | HTTP `/task` | `build_chunks`（单作用域） | ✅ 共享 |
+| `src/harness.py` | CLI 模式 | `build_chunks`（单作用域） | ⚠️ 独立实现 |
 
-GUI 那条是完整的：
+### 9.1 记忆读取：GUI 仍是唯一完整的
 
 ```python
-# 跨作用域 + 会话归属 + 常驻偏好
+# worker.py —— 跨作用域 + 会话归属 + 常驻偏好
 chunks = mstore.build_scoped_chunks(task, session_id=sid,
                                     include_global=True,
                                     max_roots=prof["chunk_roots"])
@@ -876,26 +877,43 @@ if snippets:
     system_parts.append("[MEM]\n" + "\n".join("· " + s for s in snippets))
 ```
 
-另外两条仍停在 Memory 2.1 之前：
+`control_api.py` 和 `harness.py` 仍是：
 
 ```python
-chunks = mstore.build_chunks(task)       # 只读当前会话，不读 Global
+chunks = mstore.build_chunks(task)      # 只读当前会话，不读 Global
 snippets = [c["text"] for c in chunks]
 ```
 
-**这是遗留的不一致，不是设计。** 后果：
+**后果**：这两个入口读不到 Global 偏好，也拿不到常驻 `[PREFS]`（语言、
+详细度对它们无效）。不是设计取舍，是没修的遗留。
 
-- CLI 和 HTTP 入口读不到 Global 偏好
-- 也拿不到常驻 `[PREFS]` 注入（语言、详细度对它们无效）
-- 跨会话共享的记忆只在 GUI 里生效
+### 9.2 工具参数修复：两条主路径已统一
 
-一直没修是因为这两个入口平时不用，而 `build_chunks` 本身没坏——
-只是少了新能力。补的时候照 worker.py 的写法改即可，接口都是现成的。
+这个缺口在 2026-12-07 补上了。之前 `control_api.py` 有一套**独立的 agent
+循环**，所有 JSON 修复只存在于 `worker.TaskWorker` 里 —— 于是在 GUI 修好的
+东西，在 DSH 那条路上照样失败。
 
-`control_api.py` 的 `GET /memory/search` 端点仍用旧的 `search()` + `resolve()`，
-因为它要返回原始片段供调试。
+现在修复逻辑在 `src/core/toolargs.py`，`worker` 和 `control_api` 都调它。
+`harness.py` 仍是独立实现（它很少用，且改动风险高于收益）。
 
----
+### 9.3 工具定义占用同一份窗口
+
+这是记忆预算和工具预算的交叉点，必须一起看。
+
+| 项 | token |
+|---|---|
+| 系统提示词 | ~180 |
+| 工具 schema（8 个常驻） | 893 |
+| 工具目录（折叠组清单） | 99 |
+| **固定开销合计** | **~1172** |
+
+相对于 7200 的安全线，固定开销占 16%。工具从 4 个涨到 12 个的过程中，
+`schema` 一度达到 1549 token（19%），2026-12-07 用「常驻 + 按需展开」降到
+893（见 `tool-architecture.md`）。
+
+**记忆层能用的余量因此是「7200 − 固定开销 − 对话历史 − 输出预留」**。
+检索预算设 1800 是上限，实测平均只用 8-42 token，所以工具增长没有实际挤压
+检索 —— 但如果将来把工具定义继续堆上去，先被挤掉的是对话历史。
 
 ## 十、公开 API
 
