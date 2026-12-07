@@ -1881,7 +1881,21 @@ class HarnessWindow(QMainWindow):
         self.refresh_lists()
 
     def on_task_failed(self, err):
+        """Error path.
+
+        Fold any streamed text BEFORE appending the error. Without this, a turn
+        that streamed part of an answer and then failed left that text in
+        `_live` -- never folded into `_items`, so it stayed in the plain-text
+        <pre> block and its markdown was shown literally (`**bold**` instead of
+        bold). The user saw raw asterisks above the error message.
+        """
         self.set_busy(False)
+        try:
+            if getattr(self, "_stream_started", False):
+                self.chat.end_stream()
+                self._stream_started = False
+        except Exception:
+            self._stream_started = False
         self.chat.add("err", err)
         self.set_status("失败")
 
