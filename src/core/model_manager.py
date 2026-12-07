@@ -607,10 +607,17 @@ def resident_key():
     because reporting nothing would make the idle manager skip a model that is in
     fact holding VRAM -- the exact case this whole mechanism exists to prevent.
     """
+    # Group by port before probing. bonsai and qwen4 share 8090, and port_up
+    # costs 422 ms when nothing is listening (connection timeout), so probing per
+    # model paid that twice for a single answer.
+    seen_ports = {}
     for key, spec in MODELS.items():
-        if not port_up(spec["port"]):
+        port = spec["port"]
+        if port not in seen_ports:
+            seen_ports[port] = port_up(port)
+        if not seen_ports[port]:
             continue
-        _pid, exe = _listener_exe(spec["port"])
+        _pid, exe = _listener_exe(port)
         want = (spec.get("bin") or BIN)
         if exe and os.path.normcase(exe) == os.path.normcase(want):
             return key
@@ -624,12 +631,12 @@ def resident_key():
 
 
 def status():
-    active = active_model()
-    # Both models share one port, so `port is up` cannot say which model is
-    # resident. Identify the process instead; without this, every entry sharing
-    # the port reports running=True and the idle manager tries to unload models
-    # that are not loaded.
+    # Resolve the resident model ONCE.
+    #
+    # active_model() delegates to resident_key(), so calling both meant the port
+    # probe and the PowerShell lookup ran twice -- 1.7 s of an 1.87 s startup.
     resident = resident_key()
+    active = resident
 
     rows = []
     for key, spec in MODELS.items():

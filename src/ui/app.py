@@ -315,6 +315,11 @@ class ImageLineEdit(QLineEdit):
         self.imagePasted.emit(False)
 
 
+def _qpoint(x, y):
+    from PySide6.QtCore import QPoint
+    return QPoint(x, y)
+
+
 class HarnessWindow(QMainWindow):
     # Hide the body and show a thin outline while the mouse holds the title bar.
     #
@@ -363,6 +368,7 @@ class HarnessWindow(QMainWindow):
 
         # ---------------- left
         left = QWidget()
+        self._reveal_left = left
         left.setMinimumWidth(300)
         left.setMaximumWidth(420)
         llay = QVBoxLayout(left)
@@ -508,6 +514,7 @@ class HarnessWindow(QMainWindow):
 
         # ---------------- centre
         centre = QWidget()
+        self._reveal_centre = centre
         clay = QVBoxLayout(centre)
         # right margin matters: with 0 the input row overflows by a few pixels
         # and Qt answers with a horizontal scrollbar along the whole column
@@ -682,6 +689,75 @@ class HarnessWindow(QMainWindow):
         # Z-order is cheap (enumeration only, no pixels), and the check itself
         # short-circuits unless the covering set actually changed.
         self._kick_snapshot()
+
+    def _reveal_sequence(self):
+        """Fade and slide the two columns in after the window is on screen.
+
+        Why not just let Qt paint everything at once: the window appears after
+        about 1 s of construction (mostly a model-status probe), so what the user
+        sees is a sudden full-surface pop. A short staged reveal makes the
+        arrival read as deliberate instead of as a delay.
+
+        Each column starts slightly below its final position with opacity 0 and
+        rises into place. Offsets are small (14 px) -- large ones read as
+        bouncing, which is wrong for a tool window.
+
+        QGraphicsOpacityEffect renders the widget through an offscreen pixmap, so
+        the transcript is deliberately NOT faded: a WebEngineView behind an
+        opacity effect can show a blank first frame and then flash. It gets a
+        position slide only.
+        """
+        from PySide6.QtCore import QPropertyAnimation, QEasingCurve, QTimer
+        from PySide6.QtWidgets import QGraphicsOpacityEffect, QWidget
+
+        targets = [getattr(self, "_reveal_left", None),
+                   getattr(self, "_reveal_centre", None)]
+        targets = [t for t in targets if t is not None]
+        if not targets:
+            return
+
+        # Keep references or the animations are collected mid-flight.
+        self._reveal_anims = []
+        self._reveal_effects = []
+
+        for i, w in enumerate(targets):
+            base = w.pos()
+            w.move(base + _qpoint(0, 14))
+
+            anim = QPropertyAnimation(w, b"pos", self)
+            anim.setDuration(260)
+            anim.setStartValue(base + _qpoint(0, 14))
+            anim.setEndValue(base)
+            anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+            self._reveal_anims.append(anim)
+
+            # the transcript is slide-only, see the docstring
+            if w is not getattr(self, "_reveal_centre", None):
+                eff = QGraphicsOpacityEffect(w)
+                eff.setOpacity(0.0)
+                w.setGraphicsEffect(eff)
+                fade = QPropertyAnimation(eff, b"opacity", self)
+                fade.setDuration(260)
+                fade.setStartValue(0.0)
+                fade.setEndValue(1.0)
+                fade.setEasingCurve(QEasingCurve.Type.OutCubic)
+                self._reveal_anims.append(fade)
+                self._reveal_effects.append((w, eff))
+
+            QTimer.singleShot(60 * i, anim.start)
+
+        # drop the effects afterwards: an opacity effect keeps every descendant
+        # on an offscreen surface, which is a permanent rendering cost for no
+        # benefit once the widget is opaque
+        def cleanup():
+            for w, eff in self._reveal_effects:
+                try:
+                    w.setGraphicsEffect(None)
+                except Exception:
+                    pass
+            self._reveal_effects = []
+
+        QTimer.singleShot(60 * len(targets) + 320, cleanup)
 
     def _kick_snapshot(self):
         # Do not start a refresh while the window is closing: model_manager.status()
@@ -1946,7 +2022,12 @@ class HarnessWindow(QMainWindow):
         # does not frost what is behind it.
         self._enable_transparency()
 
-
+        # staged reveal, once: the window is already on screen at this point, so
+        # the animation decorates the arrival rather than delaying it
+        if not getattr(self, "_reveal_done", False):
+            self._reveal_done = True
+            from PySide6.QtCore import QTimer as _QT
+            _QT.singleShot(0, self._reveal_sequence)
 
     def _enable_transparency(self):
         """Make the window see-through with setWindowOpacity().
