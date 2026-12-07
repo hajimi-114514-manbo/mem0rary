@@ -688,76 +688,90 @@ class HarnessWindow(QMainWindow):
         # would contain it, so the cached backdrop has to be rebuilt. Polling the
         # Z-order is cheap (enumeration only, no pixels), and the check itself
         # short-circuits unless the covering set actually changed.
+        # Install the fade effect BEFORE the first paint. If it is installed
+        # inside showEvent, the window already painted one fully-opaque frame and
+        # then snapped to 0 -- a visible flash, and the same class of bug as the
+        # position jump that made the window look like it opened twice.
+        self._reveal_preinstall()
+
         self._kick_snapshot()
 
-    def _reveal_sequence(self):
-        """Fade and slide the two columns in after the window is on screen.
+    def _reveal_preinstall(self):
+        """Set the side column's opacity to 0 before the window is first painted.
 
-        Why not just let Qt paint everything at once: the window appears after
-        about 1 s of construction (mostly a model-status probe), so what the user
-        sees is a sudden full-surface pop. A short staged reveal makes the
-        arrival read as deliberate instead of as a delay.
-
-        Each column starts slightly below its final position with opacity 0 and
-        rises into place. Offsets are small (14 px) -- large ones read as
-        bouncing, which is wrong for a tool window.
-
-        QGraphicsOpacityEffect renders the widget through an offscreen pixmap, so
-        the transcript is deliberately NOT faded: a WebEngineView behind an
-        opacity effect can show a blank first frame and then flash. It gets a
-        position slide only.
+        The fade is started later (in showEvent); only the initial transparent
+        state is established here. Splitting the two matters: installing the
+        effect after show() paints one opaque frame first, and that first frame
+        being different from the second is exactly what makes an opening look
+        like it stutters.
         """
-        from PySide6.QtCore import QPropertyAnimation, QEasingCurve, QTimer
-        from PySide6.QtWidgets import QGraphicsOpacityEffect, QWidget
+        from PySide6.QtWidgets import QGraphicsOpacityEffect
 
-        targets = [getattr(self, "_reveal_left", None),
-                   getattr(self, "_reveal_centre", None)]
-        targets = [t for t in targets if t is not None]
-        if not targets:
+        col = getattr(self, "_reveal_left", None)
+        if col is None:
+            return
+        try:
+            eff = QGraphicsOpacityEffect(col)
+            eff.setOpacity(0.0)
+            col.setGraphicsEffect(eff)
+            self._reveal_eff = eff
+        except Exception:
+            self._reveal_eff = None
+
+    def _reveal_sequence(self):
+        """Fade the side column in once the window is on screen.
+
+        Opacity only, deliberately. The columns live inside a QSplitter, which
+        owns their geometry and re-applies it on every layout pass -- animating
+        `pos` there fights the layout, and the visible result was the window
+        appearing, the column jumping down, then rising back: it read as the
+        window opening twice.
+
+        Only the side column fades. The transcript holds a QWebEngineView, and an
+        opacity effect puts a widget on an offscreen pixmap; a web view behind one
+        can paint a blank first frame and then flash, which is worse than no
+        animation at all.
+
+        The effect is removed when the animation ends: an installed opacity effect
+        keeps every descendant rendering through an offscreen surface for as long
+        as it stays on.
+        """
+        from PySide6.QtCore import QEasingCurve, QPropertyAnimation, QTimer
+        from PySide6.QtWidgets import QGraphicsOpacityEffect
+
+        col = getattr(self, "_reveal_left", None)
+        if col is None:
             return
 
-        # Keep references or the animations are collected mid-flight.
-        self._reveal_anims = []
-        self._reveal_effects = []
+        # reuse the effect installed before the first paint; installing a new one
+        # here would discard the opacity-0 state and show an opaque frame first
+        eff = getattr(self, "_reveal_eff", None)
+        if eff is None:
+            eff = QGraphicsOpacityEffect(col)
+            eff.setOpacity(0.0)
+            col.setGraphicsEffect(eff)
 
-        for i, w in enumerate(targets):
-            base = w.pos()
-            w.move(base + _qpoint(0, 14))
+        anim = QPropertyAnimation(eff, b"opacity", self)
+        anim.setDuration(220)
+        anim.setStartValue(0.0)
+        anim.setEndValue(1.0)
+        anim.setEasingCurve(QEasingCurve.Type.OutCubic)
 
-            anim = QPropertyAnimation(w, b"pos", self)
-            anim.setDuration(260)
-            anim.setStartValue(base + _qpoint(0, 14))
-            anim.setEndValue(base)
-            anim.setEasingCurve(QEasingCurve.Type.OutCubic)
-            self._reveal_anims.append(anim)
+        # keep references or both are collected mid-flight
+        self._reveal_eff = eff
+        self._reveal_anim = anim
 
-            # the transcript is slide-only, see the docstring
-            if w is not getattr(self, "_reveal_centre", None):
-                eff = QGraphicsOpacityEffect(w)
-                eff.setOpacity(0.0)
-                w.setGraphicsEffect(eff)
-                fade = QPropertyAnimation(eff, b"opacity", self)
-                fade.setDuration(260)
-                fade.setStartValue(0.0)
-                fade.setEndValue(1.0)
-                fade.setEasingCurve(QEasingCurve.Type.OutCubic)
-                self._reveal_anims.append(fade)
-                self._reveal_effects.append((w, eff))
+        anim.start()
 
-            QTimer.singleShot(60 * i, anim.start)
-
-        # drop the effects afterwards: an opacity effect keeps every descendant
-        # on an offscreen surface, which is a permanent rendering cost for no
-        # benefit once the widget is opaque
         def cleanup():
-            for w, eff in self._reveal_effects:
-                try:
-                    w.setGraphicsEffect(None)
-                except Exception:
-                    pass
-            self._reveal_effects = []
+            try:
+                col.setGraphicsEffect(None)
+            except Exception:
+                pass
+            self._reveal_eff = None
+            self._reveal_anim = None
 
-        QTimer.singleShot(60 * len(targets) + 320, cleanup)
+        QTimer.singleShot(280, cleanup)
 
     def _kick_snapshot(self):
         # Do not start a refresh while the window is closing: model_manager.status()
