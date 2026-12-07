@@ -47,28 +47,48 @@ def ensure_control_api():
 
     The GUI is now launched directly from a .lnk rather than through the VBS
     wrapper, so the API has to be brought up here to keep both alive together.
+
+    Returns a short status string rather than a bool. The old bool was
+    ambiguous: False meant both "already running" and "failed to start", so the
+    log line "control api started: False" read as "the API is not there" when it
+    was in fact serving requests. Verified with a real /task round trip.
+
+    After spawning, wait for the port to accept connections. The child binds
+    asynchronously, so returning immediately leaves a window where a caller
+    would get a connection refused.
     """
     import socket
     import subprocess
+    import time
 
     port = int(os.environ.get("BONSAI_CTL_PORT", "8099"))
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.settimeout(0.4)
-        if s.connect_ex(("127.0.0.1", port)) == 0:
-            return False  # already running
+
+    def listening():
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sk:
+            sk.settimeout(0.3)
+            return sk.connect_ex(("127.0.0.1", port)) == 0
+
+    if listening():
+        return "already running on %d" % port
 
     api = os.path.join(ROOT, "src", "control_api.py")
     if not os.path.isfile(api):
-        return False
+        return "api file missing: %s" % api
     try:
         subprocess.Popen(
             [sys.executable.replace("python.exe", "pythonw.exe"), api],
             cwd=ROOT,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        return True
-    except Exception:
-        return False
+    except Exception as e:
+        return "spawn failed: %r" % (e,)
+
+    deadline = time.time() + 8.0
+    while time.time() < deadline:
+        if listening():
+            return "started on %d" % port
+        time.sleep(0.15)
+    return "spawned but port %d did not open" % port
 
 
 def main():

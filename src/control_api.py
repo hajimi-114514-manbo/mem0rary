@@ -54,7 +54,9 @@ import session as sess_mod      # noqa: E402
 import pruner                   # noqa: E402
 import memory_store as mstore   # noqa: E402
 import model_manager            # noqa: E402
-import tool_registry            # noqa: E402
+import tool_registry
+import toolargs
+import activity            # noqa: E402
 
 PORT = int(os.environ.get("BONSAI_CTL_PORT", "8099"))
 HOST = "127.0.0.1"
@@ -105,6 +107,12 @@ def new_job(kind, params, fn):
     def runner():
         job.state = "running"
         job.started = time.time()
+        # Tell the GUI that someone is working, so its idle manager does not
+        # unload the model out from under this job.
+        try:
+            activity.touch()
+        except Exception:
+            pass
         try:
             if job.cancel_flag:
                 job.state = "cancelled"
@@ -135,6 +143,7 @@ def do_unload():
 
 def do_task(job):
     """Run one agent task synchronously inside the job thread."""
+    import urllib.error
     import urllib.request
     task = job.params.get("task") or ""
     cwd = job.params.get("cwd") or os.getcwd()
@@ -142,7 +151,12 @@ def do_task(job):
 
     base = model_manager.base_url()
     if not base:
-        raise RuntimeError("没有已加载的模型")
+        # The check was here but the code went on to use `base` anyway, and the
+        # result was a ConnectionRefusedError against the model port rather
+        # than a message that says what to do.
+        raise RuntimeError(
+            '没有已加载的模型。先调 POST /models/switch {"key": "bonsai"}，'
+            '或点 GUI 左侧的「加载」。')
 
     key = model_manager.active_model()
     sess = sess_mod.Session(job.params.get("session_id"), cwd=cwd)
@@ -174,6 +188,13 @@ def do_task(job):
     for step in range(1, max_steps + 1):
         if job.cancel_flag:
             break
+        # Refresh the heartbeat on every step. A single touch at job start is
+        # not enough: the file goes stale after 90 s, and a long task would let
+        # the GUI's idle manager unload the model in the middle of it.
+        try:
+            activity.touch()
+        except Exception:
+            pass
         payload = {
             "model": key or "bonsai",
             "messages": messages,
@@ -187,11 +208,36 @@ def do_task(job):
         data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         req = urllib.request.Request(base + "/chat/completions", data=data,
                                      headers={"Content-Type": "application/json; charset=utf-8"})
-        with urllib.request.urlopen(req, timeout=600) as r:
-            resp = json.loads(r.read().decode("utf-8"))
+        try:
+            with urllib.request.urlopen(req, timeout=600) as r:
+                resp = json.loads(r.read().decode("utf-8"))
+        except urllib.error.URLError as e:
+            # The model server went away mid-task (idle unload, or a crash).
+            # The raw ConnectionRefusedError says nothing about what to do.
+            raise RuntimeError(
+                "连不上模型服务（%s）。模型可能已被空闲卸载，"
+                "重新 POST /models/switch 加载后再试。" % (e,)) from e
 
         msg = resp["choices"][0]["message"]
         calls = msg.get("tool_calls") or []
+
+        # Repair the arguments before the message enters the history.
+        #
+        # The server re-parses tool_calls from the messages we send back, so a
+        # malformed arguments string is fatal on the NEXT request. This path had
+        # its own copy of the agent loop and never got the repair the GUI path
+        # received, which is how a fix could work in the GUI and still be missing
+        # here. The repair itself lives in core/toolargs.py so both paths share
+        # one implementation.
+        for _c in calls:
+            _fn = _c.get("function") or {}
+            _raw = _fn.get("arguments") or ""
+            if not _raw:
+                continue
+            _fixed, _valid = toolargs.repair_arguments(_raw)
+            if _valid and _fixed != _raw:
+                _fn["arguments"] = _fixed
+                _c["function"] = _fn
 
         if not calls:
             answer = (msg.get("content") or "").strip()
@@ -228,6 +274,12 @@ def do_task(job):
     sess.write_meta(task=task[:80], model=key, cwd=cwd)
     mstore.append_event("**任务**：%s\n\n**结论**：%s" % (task, answer), role="agent")
     mstore.set_state(task=task[:120], done=answer[:120], nxt="wait for next task")
+
+    # The job is done; let the GUI start counting idle again.
+    try:
+        activity.clear()
+    except Exception:
+        pass
 
     return {"answer": answer, "session_id": sess.id, "steps": trace,
             "cancelled": job.cancel_flag}

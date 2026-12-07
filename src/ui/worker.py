@@ -27,7 +27,8 @@ import memory_store as mstore
 import narrative as nv_mod
 import write_guard as wg_mod
 import reader as reader_mod   # noqa: E402
-import tool_registry            # noqa: E402
+import tool_registry
+import toolargs            # noqa: E402
 import model_manager
 import perfmon            # noqa: E402
 import profiles as profl        # noqa: E402
@@ -330,194 +331,6 @@ class TaskWorker(QThread):
             self.status.emit("上下文超限，已归档 %d 字符的工具输出" % len(content))
 
     @staticmethod
-    def _escape_control_chars(text):
-        """Escape raw newlines/tabs that appear INSIDE a JSON string value.
-
-        JSON allows whitespace between tokens, so a newline between `,` and the
-        next key is fine. A newline inside a string is not -- it must be written
-        `\n`. The model writes long text (a list of word problems, a code block)
-        with real line breaks in it, and the server rejects the whole request with
-        "Invalid control character" at whatever line that happened on.
-
-        This is deterministic, unlike the quote repair: there is no ambiguity
-        about whether a newline inside a string is meant literally. Only positions
-        where `in_str` is true are rewritten, so structure whitespace is preserved
-        as written.
-
-        Returns (text, changed).
-        """
-        out = []
-        i = 0
-        n = len(text)
-        in_str = False
-        esc = False
-        changed = False
-
-        while i < n:
-            ch = text[i]
-            if esc:
-                out.append(ch)
-                esc = False
-                i += 1
-                continue
-            if ch == "\\":
-                out.append(ch)
-                esc = True
-                i += 1
-                continue
-            if ch == '"':
-                in_str = not in_str
-                out.append(ch)
-                i += 1
-                continue
-            if in_str:
-                if ch == "\n":
-                    out.append("\\n")
-                    changed = True
-                    i += 1
-                    continue
-                if ch == "\r":
-                    # drop it: \r\n would otherwise become \n\n
-                    i += 1
-                    changed = True
-                    continue
-                if ch == "\t":
-                    out.append("\\t")
-                    changed = True
-                    i += 1
-                    continue
-            out.append(ch)
-            i += 1
-
-        return "".join(out), changed
-
-    @staticmethod
-    def _escape_inner_quotes(text):
-        """Escape bare double quotes that sit inside a JSON string value.
-
-        A model writing `{"cmd": "print("hello")"}` produces text where the quote
-        after `print(` closes the string early, so the object never terminates.
-        The ambiguity is real -- that quote could be the value's end -- so this is
-        a heuristic, not a parse. It treats a quote as the end of the value only
-        when the next non-space character is `,` `}` `]` or `:`, which is the only
-        position where a closing quote can legally appear.
-
-        Returns the rewritten text; the caller must verify it parses before using
-        it.
-        """
-        out = []
-        in_str = False
-        esc = False
-        i = 0
-        n = len(text)
-        while i < n:
-            ch = text[i]
-            if esc:
-                out.append(ch)
-                esc = False
-                i += 1
-                continue
-            if ch == "\\":
-                out.append(ch)
-                esc = True
-                i += 1
-                continue
-            if ch == '"':
-                if not in_str:
-                    in_str = True
-                    out.append(ch)
-                    i += 1
-                    continue
-                rest = text[i + 1:].lstrip()
-                if rest[:1] in (",", "}", "]", ":") or rest == "":
-                    in_str = False
-                    out.append(ch)
-                else:
-                    out.append('\\"')
-                i += 1
-                continue
-            out.append(ch)
-            i += 1
-        return "".join(out)
-
-    @staticmethod
-    def _py_literal_to_json(text):
-        """Rewrite a Python-style literal into JSON.
-
-        The model sometimes writes `[{'role': 'user', 'content': '...'}]` -- valid
-        Python, invalid JSON, because JSON requires double quotes. The server
-        parses with nlohmann/json and rejects the whole call with HTTP 500, so the
-        client never sees the tool_calls and cannot repair anything afterwards.
-
-        This is a deterministic grammar rewrite, not a guess: unlike the
-        unclosed-quote case, there is no ambiguity about where a string ends.
-        The state machine only does three things:
-
-          'x'          -> "x"      single-quoted string becomes double-quoted
-          " inside 'x' -> \"       quotes inside a string are escaped
-          \' inside 'x' -> '        Python escape that JSON spells as a bare quote
-
-        Returns (text, changed). `changed` is False when the input already used
-        double quotes, so a valid payload is never rewritten.
-        """
-        out = []
-        i = 0
-        n = len(text)
-        changed = False
-        in_str = False
-        quote = None
-
-        while i < n:
-            ch = text[i]
-
-            if in_str:
-                if ch == "\\" and i + 1 < n:
-                    nxt = text[i + 1]
-                    if quote == "'" and nxt == "'":
-                        # Python \' is a literal apostrophe; JSON needs no escape
-                        out.append("'")
-                        changed = True
-                        i += 2
-                        continue
-                    out.append(ch)
-                    out.append(nxt)
-                    i += 2
-                    continue
-                if ch == quote:
-                    in_str = False
-                    out.append('"')
-                    i += 1
-                    continue
-                if ch == '"':
-                    out.append('\\"')
-                    changed = True
-                    i += 1
-                    continue
-                out.append(ch)
-                i += 1
-                continue
-
-            if ch in ("'", '"'):
-                in_str = True
-                quote = ch
-                if ch == "'":
-                    changed = True
-                out.append('"')
-                i += 1
-                continue
-
-            out.append(ch)
-            i += 1
-
-        if not changed:
-            return text, False
-
-        result = "".join(out)
-        for py, js in (("True", "true"), ("False", "false"), ("None", "null")):
-            result = re.sub(r"\b%s\b" % py, js, result)
-        return result, True
-
-    @staticmethod
     def _parse_tool_args(raw):
         """Parse tool arguments, repairing the common failure first.
 
@@ -539,7 +352,7 @@ class TaskWorker(QThread):
         # the NameError was swallowed by the except below, so the repair silently
         # never ran while every test still passed.
         try:
-            converted, did = TaskWorker._py_literal_to_json(raw)
+            converted, did = toolargs._py_literal_to_json(raw)
             if did:
                 return json.loads(converted), None
         except Exception:
@@ -861,26 +674,13 @@ class TaskWorker(QThread):
                 #
                 # Order matters: quotes are converted first so the control-char
                 # pass can track string boundaries via double quotes only.
-                fixed = raw
-                for _pass in (
-                    TaskWorker._py_literal_to_json,
-                    TaskWorker._escape_control_chars,
-                    TaskWorker._escape_inner_quotes,
-                ):
-                    try:
-                        json.loads(fixed)
-                        break                      # nothing left to fix
-                    except Exception:
-                        pass
-                    try:
-                        candidate, did = _pass(fixed)
-                    except Exception:
-                        continue
-                    if did and candidate != fixed:
-                        fixed = candidate
-                try:
-                    json.loads(fixed)
-                except Exception:
+                # toolargs.repair_arguments holds the three passes, in the order
+                # that works, and only accepts a result that json.loads confirms.
+                # The first two are deterministic (Python literal quoting, raw
+                # newlines inside string values); the third is a heuristic for
+                # bare inner quotes.
+                fixed, valid = toolargs.repair_arguments(raw)
+                if not valid:
                     fixed = raw          # nothing worked; keep the original
                 if fixed != raw:
                     fn["arguments"] = fixed

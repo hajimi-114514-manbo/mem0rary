@@ -82,6 +82,23 @@ class IdleManager:
             self._last_activity = time.monotonic()
             return False
 
+        # Activity from ANOTHER process counts too.
+        #
+        # The GUI and control_api are separate processes, so a task driven over
+        # HTTP is invisible to the GUI's activity clock. Measured: the first API
+        # task succeeded, the second failed with ConnectionRefusedError because
+        # the idle manager had unloaded the model in between.
+        #
+        # The API writes a heartbeat file while a job is running; this checks its
+        # mtime. Cheap: one stat() per tick, and the tick is 15 s.
+        try:
+            import activity as _activity
+            if _activity.active_now():
+                self._last_activity = time.monotonic()
+                return False
+        except Exception:
+            pass
+
         if (time.monotonic() - self._last_activity) < limit:
             return False
 

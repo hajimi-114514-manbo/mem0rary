@@ -9,6 +9,97 @@
 
 外部代理（DSH 等）用它完全操控 Bonsai Harness。
 
+## DSH 直连（最快的一条路）
+
+DSH 里最省事的做法是让一个脚本去调 HTTP，而不是去折腾 socket。
+
+```python
+# dsh_bonsai.py
+import json
+import time
+import urllib.request
+
+BASE = "http://127.0.0.1:8099"
+
+
+def _call(path, body=None):
+    data = json.dumps(body, ensure_ascii=False).encode("utf-8") if body else None
+    req = urllib.request.Request(
+        BASE + path, data=data,
+        headers={"Content-Type": "application/json; charset=utf-8"})
+    with urllib.request.urlopen(req, timeout=60) as r:
+        return json.loads(r.read().decode("utf-8"))
+
+
+def run_task(task, cwd=None, timeout=600):
+    # Run one task and wait for it. Returns the final answer dict.
+    body = {"task": task, "max_steps": 10}
+    if cwd:
+        body["cwd"] = cwd
+    job = _call("/task", body)["data"]["job"]
+
+    t0 = time.time()
+    while time.time() - t0 < timeout:
+        d = _call("/jobs/" + job)["data"]
+        if d.get("state") in ("done", "error", "cancelled"):
+            if d.get("state") != "done":
+                raise RuntimeError(d.get("error") or d.get("state"))
+            return d.get("result")
+        time.sleep(2)
+    raise TimeoutError("job %s did not finish in %ds" % (job, timeout))
+
+
+if __name__ == "__main__":
+    print(run_task("Answer in one word: what is 2+2?"))
+```
+
+**实测**（2026-12-07，模型已加载）：
+
+```
+/health   -> {"ok": true, "data": {"status": "ok", "port": 8099}}
+/status   -> active=bonsai, vram_used_mib=7767, loaded=true
+POST /task-> {"ok": true, "data": {"job": "a21f79bd1581"}}
+轮询      -> state=done, 6.0 seconds
+result    -> {'answer': '4', 'session_id': '20261207-173057-24debe'}
+```
+
+**要点**：
+
+- **端口 8099**，只监听 `127.0.0.1`。GUI 启动时会自动拉起它，不用手动开。
+- **长任务必须轮询**。27B 在这张卡上一次操作要 9-20 秒，切模型 40-50 秒，
+  HTTP 客户端早超时了。
+- **返回体是两层**：`{"ok": true, "data": {...}}`。`job` 在 `data` 里。
+- **答案在 `result.answer`**，不是 `result` 本身。
+- **模型必须先加载**，否则 `/task` 报「没有已加载的模型」。
+  用 `POST /models/switch {"key": "bonsai"}`，或点 GUI 左侧「加载」。
+
+### 从 DSH 用 shell 工具调
+
+DSH 的 `pwsh` 工具可以直接跑：
+
+```powershell
+$body = @{ task = "用一句话回答：2+2 等于几？只给数字。" } | ConvertTo-Json
+$r = Invoke-RestMethod -Uri http://127.0.0.1:8099/task -Method Post `
+     -Body $body -ContentType 'application/json'
+$job = $r.data.job
+Start-Sleep -Seconds 2
+(Invoke-RestMethod "http://127.0.0.1:8099/jobs/$job").data.result.answer
+```
+
+### 排错
+
+| 现象 | 原因 |
+|---|---|
+| 连接被拒绝 | 端口 8099 没起。手跑 `python src\control_api.py`，或重开 GUI |
+| `没有已加载的模型` | 模型没加载。先 `POST /models/switch` |
+| job 一直 running | 模型在忙。`/status` 看 `vram_used_mib` |
+| GUI 日志写 `control api: already running on 8099` | 正常，端口被占用说明服务在跑 |
+
+> 旧日志写的是 `control api started: False`，那个 False 既表示「已在运行」也表示
+> 「启动失败」，容易被误读成「服务没起来」。现在会写清楚是哪种情况。
+
+---
+
 ## 启动
 
 ```powershell
