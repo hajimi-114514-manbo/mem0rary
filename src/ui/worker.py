@@ -6,6 +6,7 @@
 import time
 import urllib.error
 import json
+import re
 import threading
 import os
 import sys
@@ -329,6 +330,83 @@ class TaskWorker(QThread):
             self.status.emit("上下文超限，已归档 %d 字符的工具输出" % len(content))
 
     @staticmethod
+    def _py_literal_to_json(text):
+        """Rewrite a Python-style literal into JSON.
+
+        The model sometimes writes `[{'role': 'user', 'content': '...'}]` -- valid
+        Python, invalid JSON, because JSON requires double quotes. The server
+        parses with nlohmann/json and rejects the whole call with HTTP 500, so the
+        client never sees the tool_calls and cannot repair anything afterwards.
+
+        This is a deterministic grammar rewrite, not a guess: unlike the
+        unclosed-quote case, there is no ambiguity about where a string ends.
+        The state machine only does three things:
+
+          'x'          -> "x"      single-quoted string becomes double-quoted
+          " inside 'x' -> \"       quotes inside a string are escaped
+          \' inside 'x' -> '        Python escape that JSON spells as a bare quote
+
+        Returns (text, changed). `changed` is False when the input already used
+        double quotes, so a valid payload is never rewritten.
+        """
+        out = []
+        i = 0
+        n = len(text)
+        changed = False
+        in_str = False
+        quote = None
+
+        while i < n:
+            ch = text[i]
+
+            if in_str:
+                if ch == "\\" and i + 1 < n:
+                    nxt = text[i + 1]
+                    if quote == "'" and nxt == "'":
+                        # Python \' is a literal apostrophe; JSON needs no escape
+                        out.append("'")
+                        changed = True
+                        i += 2
+                        continue
+                    out.append(ch)
+                    out.append(nxt)
+                    i += 2
+                    continue
+                if ch == quote:
+                    in_str = False
+                    out.append('"')
+                    i += 1
+                    continue
+                if ch == '"':
+                    out.append('\\"')
+                    changed = True
+                    i += 1
+                    continue
+                out.append(ch)
+                i += 1
+                continue
+
+            if ch in ("'", '"'):
+                in_str = True
+                quote = ch
+                if ch == "'":
+                    changed = True
+                out.append('"')
+                i += 1
+                continue
+
+            out.append(ch)
+            i += 1
+
+        if not changed:
+            return text, False
+
+        result = "".join(out)
+        for py, js in (("True", "true"), ("False", "false"), ("None", "null")):
+            result = re.sub(r"\b%s\b" % py, js, result)
+        return result, True
+
+    @staticmethod
     def _parse_tool_args(raw):
         """Parse tool arguments, repairing the common failure first.
 
@@ -340,6 +418,21 @@ class TaskWorker(QThread):
             return json.loads(raw), None
         except Exception as e:
             first_err = str(e)[:60]
+
+        # Python literal -> JSON, before anything else. This covers the very
+        # common "[{'role': 'user', ...}]" shape, which is a grammar difference
+        # rather than corruption and can therefore be converted exactly.
+        #
+        # Called on the class, not on self: this is a @staticmethod, so `self` is
+        # not in scope here. The first attempt used self._py_literal_to_json and
+        # the NameError was swallowed by the except below, so the repair silently
+        # never ran while every test still passed.
+        try:
+            converted, did = TaskWorker._py_literal_to_json(raw)
+            if did:
+                return json.loads(converted), None
+        except Exception:
+            pass
 
         text = raw.strip()
         # insert a backslash before quotes that sit inside a string value
