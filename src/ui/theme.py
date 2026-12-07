@@ -85,6 +85,15 @@ PALETTES = {
         "warn": "#c19340",
         "err": "#c86060",
         "divider": "#eef1f4",
+        # Control surfaces. These four were referenced by the stylesheet but only
+        # defined in the dark palette, so switching to light left the properties
+        # empty and controls rendered as transparent or pure black. Values keep
+        # the same relationship as dark: slightly lighter than the panel, darker
+        # on press, with a faint border.
+        "control_bg": "#f4f6f9",
+        "control_bg_hover": "#e8ecf1",
+        "control_bg_pressed": "#dfe4eb",
+        "control_border": "rgba(0,0,0,0.08)",
     },
 }
 
@@ -277,14 +286,26 @@ QTextEdit {{
 }}
 
 QComboBox {{
+    /* Matches QToolButton: no visible border, dim text, same padding and
+       radius. They share a row, so a bordered bright combo beside flat dim
+       buttons read as two different control families. The border colour is
+       the background itself -- same 1px box model as the buttons, no line. */
     background-color: {control_bg};
-    border: 1px solid {control_border};
+    border: 1px solid {control_bg};
     border-radius: 7px;
     padding: 4px 10px;
     min-height: 24px;
+    color: {text_dim};
+}}
+QComboBox:hover {{
+    background-color: {control_bg_hover};
+    border-color: {control_border};
     color: {text};
 }}
-QComboBox:hover {{ background-color: {control_bg_hover}; }}
+QComboBox:on {{
+    border-color: {accent_soft};
+    color: {text};
+}}
 QComboBox::drop-down {{ border: none; width: 20px; }}
 QComboBox QAbstractItemView {{
     background-color: {panel_bg};
