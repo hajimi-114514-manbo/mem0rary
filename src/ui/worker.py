@@ -330,6 +330,55 @@ class TaskWorker(QThread):
             self.status.emit("上下文超限，已归档 %d 字符的工具输出" % len(content))
 
     @staticmethod
+    def _escape_inner_quotes(text):
+        """Escape bare double quotes that sit inside a JSON string value.
+
+        A model writing `{"cmd": "print("hello")"}` produces text where the quote
+        after `print(` closes the string early, so the object never terminates.
+        The ambiguity is real -- that quote could be the value's end -- so this is
+        a heuristic, not a parse. It treats a quote as the end of the value only
+        when the next non-space character is `,` `}` `]` or `:`, which is the only
+        position where a closing quote can legally appear.
+
+        Returns the rewritten text; the caller must verify it parses before using
+        it.
+        """
+        out = []
+        in_str = False
+        esc = False
+        i = 0
+        n = len(text)
+        while i < n:
+            ch = text[i]
+            if esc:
+                out.append(ch)
+                esc = False
+                i += 1
+                continue
+            if ch == "\\":
+                out.append(ch)
+                esc = True
+                i += 1
+                continue
+            if ch == '"':
+                if not in_str:
+                    in_str = True
+                    out.append(ch)
+                    i += 1
+                    continue
+                rest = text[i + 1:].lstrip()
+                if rest[:1] in (",", "}", "]", ":") or rest == "":
+                    in_str = False
+                    out.append(ch)
+                else:
+                    out.append('\\"')
+                i += 1
+                continue
+            out.append(ch)
+            i += 1
+        return "".join(out)
+
+    @staticmethod
     def _py_literal_to_json(text):
         """Rewrite a Python-style literal into JSON.
 
@@ -716,6 +765,42 @@ class TaskWorker(QThread):
                 # the log write happens once after the loop, where both exits
                 # (plain answer and final_answer tool) converge
                 break
+
+            # Repair every tool call's arguments BEFORE the message enters the
+            # history.
+            #
+            # The server re-parses tool_calls from the messages we send back, so a
+            # malformed arguments string is fatal on the NEXT request, not this
+            # one. Verified directly: a history entry with
+            #   {"cmd": "print("hello")"}
+            # returns HTTP 500 from the server, while the escaped form returns 200.
+            #
+            # The repair used to run after this append and only on a local
+            # variable, so the history kept the broken text and every subsequent
+            # step in the same turn failed the same way.
+            for c in calls:
+                fn = c.get("function") or {}
+                raw = fn.get("arguments") or ""
+                if not raw:
+                    continue
+                fixed, changed = self._py_literal_to_json(raw)
+                if not changed:
+                    fixed = raw
+                # the quote-repair pass: escape bare quotes inside string values
+                try:
+                    json.loads(fixed)
+                except Exception:
+                    escaped = TaskWorker._escape_inner_quotes(fixed)
+                    if escaped != fixed:
+                        try:
+                            json.loads(escaped)
+                            fixed = escaped
+                        except Exception:
+                            pass
+                if fixed != raw:
+                    fn["arguments"] = fixed
+                    c["function"] = fn
+                    self.status.emit("已修复第 %d 步的工具参数转义" % step)
 
             messages.append(msg)
             for c in calls:
