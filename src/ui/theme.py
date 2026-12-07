@@ -286,12 +286,16 @@ QTextEdit {{
 }}
 
 QComboBox {{
-    /* Matches QToolButton: no visible border, dim text, same padding and
-       radius. They share a row, so a bordered bright combo beside flat dim
-       buttons read as two different control families. The border colour is
-       the background itself -- same 1px box model as the buttons, no line. */
+    /* Matches QToolButton in colour AND box: no border at all, dim text, same
+       padding and radius, same content height.
+
+       A 1px border was kept at first to preserve the box model, but QSS adds
+       borders on top of min-height while QToolButton has none, so the combo
+       measured 2px taller and its 13px text sat in a 26px area instead of 34 --
+       same widget height, visibly different text block. Dropping the border puts
+       both at min-height 24 + padding 8 = 32 content height. */
     background-color: {control_bg};
-    border: 1px solid {control_bg};
+    border: none;
     border-radius: 7px;
     padding: 4px 10px;
     min-height: 24px;
@@ -299,11 +303,10 @@ QComboBox {{
 }}
 QComboBox:hover {{
     background-color: {control_bg_hover};
-    border-color: {control_border};
     color: {text};
 }}
 QComboBox:on {{
-    border-color: {accent_soft};
+    background-color: {control_bg_hover};
     color: {text};
 }}
 QComboBox::drop-down {{ border: none; width: 20px; }}
