@@ -313,20 +313,32 @@ details.toolcard.open > .toolwrap { grid-template-rows: 1fr; }
 </style></head>
 <body><div id="messages">%(body)s</div>
 <script>
-document.querySelectorAll('.copybtn').forEach(function (b) {
-    b.addEventListener('click', function () {
-        var raw = b.getAttribute('data-code') || '';
-        var ta = document.createElement('textarea');
-        ta.value = raw;
-        document.body.appendChild(ta);
-        ta.select();
-        try { document.execCommand('copy'); } catch (e) {}
-        document.body.removeChild(ta);
-        var old = b.textContent;
-        b.textContent = '已复制';
-        b.classList.add('done');
-        setTimeout(function () { b.textContent = old; b.classList.remove('done'); }, 1200);
-    });
+// Copy buttons hand the text to Python instead of copying here.
+//
+// Two independent failures made the old approach useless:
+//
+//   1. document.execCommand('copy') always returns False under QtWebEngine
+//      (measured). The button said 已复制 while the clipboard stayed empty --
+//      feedback without effect, the worst kind.
+//
+//   2. The listener was attached once with querySelectorAll('.copybtn'), so it
+//      never saw buttons added later. Every streamed answer was uncopyable.
+//
+// So: delegated listener, and it only records the text. Python polls
+// window.__pending_copy, writes the real clipboard with QClipboard, and calls
+// back to reset the label. Delegation also survives _rebuild_page(), which
+// replaces every node.
+window.__pending_copy = null;
+
+document.addEventListener('click', function (e) {
+    var b = e.target;
+    while (b && b !== document && !(b.classList && b.classList.contains('copybtn'))) {
+        b = b.parentElement;
+    }
+    if (!b || b === document) return;
+    window.__pending_copy = b.getAttribute('data-code') || '';
+    b.classList.add('done');
+    b.textContent = '已复制';
 });
 
 // Tool card open/close with animation.

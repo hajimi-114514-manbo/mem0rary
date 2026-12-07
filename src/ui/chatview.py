@@ -127,6 +127,9 @@ class ChatView(QWebEngineView):
                 if kind == "tool":
                     self._stream_tool_text(card_id, text, chunk)
 
+        if self._ready:
+            self._start_clipboard_pump()
+
     def _scroll_bottom(self):
         if self._ready:
             self.page().runJavaScript(
@@ -208,6 +211,54 @@ class ChatView(QWebEngineView):
             self._dom_count = len(self._items)
             self.setHtml(mdr.full_page(self._body_html(), _palette()),
                          QUrl("about:blank"))
+        except Exception:
+            pass
+
+    def _start_clipboard_pump(self):
+        """Poll the page for a pending copy request.
+
+        The page cannot copy by itself: document.execCommand('copy') returns
+        False under QtWebEngine (measured -- the button reported 已复制 while the
+        clipboard stayed empty), and triggerAction(Copy) needs a real visible
+        selection. So the page only records what the user asked for, and the
+        clipboard is written here with QClipboard, which is unconditional.
+
+        200 ms is chosen against human perception: a click that lands on the
+        clipboard within a fifth of a second feels immediate, and the poll is a
+        single runJavaScript call with no DOM work.
+        """
+        if getattr(self, "_clip_timer", None) is not None:
+            return
+        from PySide6.QtCore import QTimer
+
+        self._clip_timer = QTimer(self)
+        self._clip_timer.setInterval(200)
+        self._clip_timer.timeout.connect(self._drain_clipboard)
+        self._clip_timer.start()
+
+    def _drain_clipboard(self):
+        """Take window.__pending_copy if the page set one, and copy it."""
+        def got(value):
+            if not value:
+                return
+            try:
+                from PySide6.QtWidgets import QApplication
+                cb = QApplication.clipboard()
+                if cb is not None:
+                    cb.setText(value)
+            except Exception:
+                return
+            # clear it so the next poll does not copy again and the label can
+            # reset on the page
+            self.page().runJavaScript(
+                "(function(){window.__pending_copy=null;"
+                "document.querySelectorAll('.copybtn.done').forEach(function(b){"
+                "b.classList.remove('done');b.textContent='\u590d\u5236';});})()")
+
+        try:
+            self.page().runJavaScript(
+                "(function(){var v=window.__pending_copy;"
+                "window.__pending_copy=null;return v;})()", got)
         except Exception:
             pass
 
