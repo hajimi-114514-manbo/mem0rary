@@ -317,10 +317,16 @@ class ChatView(QWebEngineView):
         #
         # Closed by default: a tool result can be thousands of characters and
         # would otherwise bury the conversation it belongs to.
+        # The details element carries `open` permanently and .open drives the
+        # animation instead. A closed <details> drops its content from the render
+        # tree instantly, so nothing is left to animate on collapse -- the body
+        # would disappear rather than shrink.
         html = (
-            '<details class="toolcard" id="%s">'
+            '<details class="toolcard" id="%s" open>'
             '<summary class="toolhead">%s</summary>'
+            '<div class="toolwrap"><div class="toolinner">'
             '<pre class="toolout"></pre>'
+            '</div></div>'
             '</details>' % (card_id, mdr._html.escape(head)))
         self._items.append(("__raw__", html))
         self._rerender()

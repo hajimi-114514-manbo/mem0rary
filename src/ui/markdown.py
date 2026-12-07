@@ -216,8 +216,27 @@ pre.live {
     cursor: pointer; list-style: none; outline: none;
 }
 .toolhead::-webkit-details-marker { color: %(accent)s; }
-/* a closed card must show only its head, not reserve space for the body */
-details.toolcard:not([open]) > pre.toolout { display: none; }
+/* Expand/collapse animation.
+   The body is wrapped in a grid container and the row track goes 0fr -> 1fr.
+   That animates to the content's natural height without knowing it -- tool
+   output can be ten lines or ten thousand characters, and max-height would
+   need a guessed ceiling (too small clips, too large distorts the timing).
+
+   <details> is kept permanently open, with .open on the element driving the
+   track. Reason: a closed <details> removes its content from the render tree
+   immediately, so a collapse transition has no starting point and the body
+   would vanish instead of shrinking. The JS at the bottom of the page
+   intercepts the summary click to prevent the native toggle. */
+.toolwrap {
+    display: grid; grid-template-rows: 0fr;
+    transition: grid-template-rows .24s ease-out;
+}
+details.toolcard.open > .toolwrap { grid-template-rows: 1fr; }
+.toolwrap > .toolinner { overflow: hidden; min-height: 0; }
+/* no transition while the user has asked for reduced motion */
+@media (prefers-reduced-motion: reduce) {
+    .toolwrap { transition: none; }
+}
 .toolout {
     margin: 0; padding: 9px 12px; overflow-x: auto;
     font-family: "Cascadia Mono", Consolas, monospace;
@@ -308,6 +327,26 @@ document.querySelectorAll('.copybtn').forEach(function (b) {
         b.classList.add('done');
         setTimeout(function () { b.textContent = old; b.classList.remove('done'); }, 1200);
     });
+});
+
+// Tool card open/close with animation.
+//
+// Delegated from document, not bound per card: _rebuild_page() replaces every
+// node, so per-element listeners would be lost and the cards would fall back to
+// the native <details> toggle (instant, no animation).
+//
+// preventDefault stops the browser from flipping [open]; the .open class drives
+// the grid track instead. See .toolwrap in the stylesheet for why.
+document.addEventListener('click', function (e) {
+    var s = e.target;
+    while (s && s !== document && !(s.tagName === 'SUMMARY'
+            && s.parentElement && s.parentElement.classList.contains('toolcard'))) {
+        s = s.parentElement;
+    }
+    if (!s || s === document) return;
+    e.preventDefault();
+    var card = s.parentElement;
+    card.classList.toggle('open');
 });
 </script>
 </body></html>""" % {
