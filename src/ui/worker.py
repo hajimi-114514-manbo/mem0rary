@@ -162,7 +162,11 @@ class TaskWorker(QThread):
         # rejects the value "medium" outright. thinking_payload() returns the
         # right fragment for the active model, so merge rather than assign.
         payload.update(model_manager.thinking_payload())
-        payload["tools"] = tool_registry.schemas()
+        # Only resident tools plus any group this task already expanded.
+        # 1549 tokens of definitions on every request is 19% of the window, and
+        # most of it is detail the current task cannot use.
+        payload["tools"] = tool_registry.schemas(
+            expanded=getattr(self, "_expanded_groups", set()))
         data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         req = urllib.request.Request(
             base + "/chat/completions", data=data,
@@ -595,6 +599,7 @@ class TaskWorker(QThread):
             "  2. run_script 执行这个文件\n"
             "run_cmd 只用于单行短命令（上限 400 字符），超过会被拒绝。\n"
             "任务完成时调用 final_answer 提交结论。输出简短，中文。",
+            tool_registry.catalog_text(),
             "[STATE] " + state_line,
         ]
         if pref_lines:
@@ -697,6 +702,21 @@ class TaskWorker(QThread):
                 name = c["function"]["name"]
                 raw_args = c["function"]["arguments"] or "{}"
                 args, parse_err = self._parse_tool_args(raw_args)
+
+                # list_tools is answered here, not by a file/exec handler: it
+                # only extends the set of schemas sent on the next request.
+                if name == "list_tools":
+                    text, group = tool_registry.expand(name, args, tools)
+                    if group:
+                        if not hasattr(self, "_expanded_groups"):
+                            self._expanded_groups = set()
+                        self._expanded_groups.add(group)
+                    self.tool_start.emit(name, raw_args)
+                    self.tool_done.emit(name, (text or "")[:200])
+                    messages.append({"role": "tool",
+                                     "tool_call_id": c.get("id", ""),
+                                     "content": text or "错误"})
+                    continue
                 if parse_err:
                     # A malformed argument blob used to abort the whole turn.
                     # The usual cause is the model embedding a quote inside a

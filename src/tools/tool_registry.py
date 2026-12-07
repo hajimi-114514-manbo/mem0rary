@@ -270,23 +270,130 @@ _SCHEMAS = [
 ]
 
 
-def schemas():
-    return _SCHEMAS
-
-
-# --------------------------------------------------------------------- tools
-# A long command is the single most reliable predictor of a JSON tool-call
-# failure. The model has to serialise the whole thing into one JSON string, and
-# Python code contains quotes, backslashes and newlines that must survive two
-# layers of escaping. When it gets that wrong the SERVER rejects the call before
-# the client ever sees it (nlohmann/json parse_error, HTTP 500), so no client-side
-# repair can run -- the turn is simply lost.
+# ---------------------------------------------------------------- tiers
 #
-# 400 characters is roughly where the failure rate stops being noise: a one-liner
-# with two quoted paths still fits, while anything that needs a heredoc or a
-# multi-line script does not. The message is actionable rather than a bare
-# refusal, because a refusal the model cannot act on just wastes another turn.
-CMD_SOFT_LIMIT = 400
+# Tool definitions cost tokens on EVERY request, and the bill has grown: 11 tools
+# is now 1548 tokens, 19% of the 8192 window. Most of that is detail the current
+# task cannot use -- update_narrative alone is 456 tokens of narrative-card
+# parameters, useless in a code task.
+#
+# So the high-frequency tools stay resident and the rest are folded into named
+# groups the model can expand on demand. Measured:
+#
+#   as-is                1548
+#   resident + catalog    779   (code task, saves 769)
+#   + web                 975   (needs network, saves 573)
+#   + read               1337   (novel/long-read, saves 211)
+#   everything expanded  1677   (WORSE than flat 1548)
+#
+# The last line is why folding must be lazy: pre-expanding defeats the purpose.
+#
+# Resident tools are chosen by expected frequency, not size. A task almost always
+# reads, writes and runs something, so keeping those inline avoids a list_tools
+# round trip -- and a round trip is 9-20 s on this card, far more expensive than
+# the ~400 tokens it saves.
+RESIDENT = ("read_file", "write_file", "edit_file",
+            "run_cmd", "run_script", "final_answer")
+
+FOLDED = {
+    "web": {
+        "desc": "联网搜索与抓取网页正文",
+        "tools": ("web_search", "web_fetch"),
+    },
+    "read": {
+        "desc": "分批读长文/小说，更新场景卡、人物卡、伏笔",
+        "tools": ("read_long_text", "update_narrative"),
+    },
+    "ask": {
+        "desc": "向用户提问并等待回答",
+        "tools": ("ask_user",),
+    },
+}
+
+_LIST_TOOLS_SCHEMA = {
+    "type": "function",
+    "function": {
+        "name": "list_tools",
+        "description": ("展开一组工具的完整定义。默认只带常用工具，"
+                        "需要联网/读长文/提问时先展开对应组"),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "group": {"type": "string", "enum": sorted(FOLDED.keys()),
+                          "description": "要展开的组名"},
+            },
+            "required": ["group"],
+        },
+    },
+}
+
+
+def catalog_text():
+    """One line per folded group. Ships on every request, so it stays short.
+
+    The hint differentiates by argument count, because that is what decides
+    whether a model can call a tool it cannot see. Measured with only this
+    catalog present: the model called web_search correctly (one argument, name
+    is obvious), but would have to invent update_narrative's `action` enum out of
+    eighteen parameters. So simple groups say "call it directly" and complex ones
+    say "expand first" -- telling it to expand everything would spend a 9-20 s
+    round trip to save nothing.
+    """
+    lines = ["工具组（默认未展开，展开用 list_tools；本任务内保持）："]
+    for name, spec in FOLDED.items():
+        n_args = 0
+        for t in spec["tools"]:
+            sc = next((x for x in _SCHEMAS
+                       if x["function"]["name"] == t), None)
+            if sc:
+                n_args = max(n_args,
+                             len(sc["function"]["parameters"]
+                                 .get("properties", {})))
+        hint = ("参数简单，可直接按名字调用" if n_args <= 3
+                else "参数多，先展开再用")
+        lines.append("- %s：%s（%s）" % (name, spec["desc"], hint))
+    return "\n".join(lines)
+
+def schemas(expanded=()):
+    """Tool definitions for one request.
+
+    `expanded` is the set of group names the model has already asked for. Those
+    groups contribute their full schemas; the rest appear only in the catalog
+    (which the caller injects as text, see catalog_text).
+
+    Called with no argument this returns the resident set plus list_tools, which
+    is what a fresh task starts with.
+    """
+    by_name = {sc["function"]["name"]: sc for sc in _SCHEMAS}
+    out = [by_name[n] for n in RESIDENT if n in by_name]
+    out.append(_LIST_TOOLS_SCHEMA)
+    for group in expanded or ():
+        spec = FOLDED.get(group)
+        if not spec:
+            continue
+        for n in spec["tools"]:
+            if n in by_name and by_name[n] not in out:
+                out.append(by_name[n])
+    return out
+
+
+def all_schemas():
+    """Every schema, resident and folded. Used by /status and tests."""
+    return list(_SCHEMAS)
+
+
+def expand(name, args, ctx):
+    """Handle list_tools. Returns (text, group) or (None, None) when not ours."""
+    if name != "list_tools":
+        return None, None
+    group = (args.get("group") or "").strip()
+    spec = FOLDED.get(group)
+    if not spec:
+        return ("错误：未知工具组 %r。可选：%s"
+                % (group, ", ".join(sorted(FOLDED))), None)
+    names = ", ".join(spec["tools"])
+    return ("已展开 %s 组：%s。\n%s\n这些工具的完整定义从下一步开始出现在请求里。"
+            % (group, names, spec["desc"]), group)
 
 
 def _run_cmd(args, ctx):
@@ -948,7 +1055,11 @@ def execute(name, args, ctx):
 
     fn = _HANDLERS.get(name)
     if not fn:
-        return "错误：未知工具 %s" % name, False, {}
+        # Listing what exists costs a few tokens and saves a guessing round.
+        # "未知工具 web_serch" alone leaves the model to try again blind.
+        known = sorted(_HANDLERS.keys())
+        return ("错误：没有名为 %r 的工具。可用：%s"
+                % (name, ", ".join(known))), False, {}
     try:
         return fn(args, ctx), False, {}
     except Exception as e:

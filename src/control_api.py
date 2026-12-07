@@ -186,6 +186,9 @@ def do_task(job):
     tools = tool_registry.build(cwd)
     trace = []
     answer = ""
+    # Groups the model has asked to expand during THIS task. Reset per task so
+    # one task's needs do not leak into the next.
+    _expanded = set()
 
     for step in range(1, max_steps + 1):
         if job.cancel_flag:
@@ -202,7 +205,7 @@ def do_task(job):
             "messages": messages,
             "max_tokens": 700,
             "temperature": 0.4,
-            "tools": tool_registry.schemas(),
+            "tools": tool_registry.schemas(expanded=_expanded),
         }
         # model-shaped thinking fields: Bonsai nests them, Qwen4 wants a
         # top-level reasoning_effort and rejects "medium"
@@ -253,6 +256,16 @@ def do_task(job):
                 args = json.loads(c["function"]["arguments"] or "{}")
             except Exception:
                 args = {}
+
+            # list_tools only changes which schemas ship on the next request.
+            if name == "list_tools":
+                text, group = tool_registry.expand(name, args, tools)
+                if group:
+                    _expanded.add(group)
+                messages.append({"role": "tool",
+                                 "tool_call_id": c.get("id", ""),
+                                 "content": text or "错误"})
+                continue
             result, is_final, meta = tool_registry.execute(name, args, tools)
             pruned_text, changed, raw_id = pruner.prune_tool_result(name, args, result)
 
