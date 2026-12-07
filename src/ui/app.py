@@ -1729,9 +1729,6 @@ class HarnessWindow(QMainWindow):
             task = "请解释这张图里的文字内容。"
         if self.worker and self.worker.isRunning():
             return
-        if not model_manager.active_model():
-            self.chat.add("err", "还没有加载模型。等加载完成，或在左侧点「切换」。")
-            return
 
         # fold in any OCR'd image text: the model never sees the image, only
         # what the recogniser extracted from it
@@ -1746,7 +1743,20 @@ class HarnessWindow(QMainWindow):
 
         self.input.clear()
         self.on_clear_attachment()
-        self.chat.add("user", label)
+        # Show the user's own text FIRST.
+        #
+        # The model-availability check below costs ~400 ms on a cold cache (it
+        # probes the port and, when something is listening, spawns PowerShell to
+        # identify the process). Running it before this line meant the user
+        # pressed Enter and then waited, staring at an empty conversation, for a
+        # question they had already typed.
+        self.chat.add("user", label, animate=True)
+
+        if not model_manager.active_model():
+            self.chat.add("err", "还没有加载模型。等加载完成，或在左侧点「切换」。")
+            self.set_status("未加载模型")
+            return
+
         self._stream_started = False
         self.set_busy(True)
 

@@ -193,6 +193,49 @@ class ChatView(QWebEngineView):
         except Exception:
             pass
 
+    def _append_js(self, html, animate=False):
+        """JS that appends one message node.
+
+        With animate=True the node starts 6 px low and transparent, then a
+        transition on the next frame brings it into place. Small offset: the
+        message is content the user just typed, so it should feel like it
+        arrived, not like it flew in.
+
+        A transition rather than an @keyframes animation. Keyframes replay every
+        time the element is re-created, and _rebuild_page() re-creates every node
+        -- switching sessions would make the whole transcript flash in sequence.
+        Transitions only fire when a property actually changes, which is exactly
+        once here.
+
+        prefers-reduced-motion is honoured: the class is still applied but the
+        media query in the stylesheet collapses the duration to 0.
+        """
+        if animate:
+            style = ("opacity:0;transform:translateY(6px);"
+                     "transition:opacity .18s ease-out,transform .18s ease-out;")
+        else:
+            style = ""
+
+        # requestAnimationFrame twice: the first frame commits the initial style,
+        # the second removes it. Removing it in the same frame as insertion gives
+        # the browser nothing to animate from.
+        return ("(function(){"
+                "var m=document.getElementById('messages');if(!m){return;}"
+                "var d=document.createElement('div');"
+                "d.innerHTML=%s;"
+                "var added=[];"
+                "while(d.firstChild){var n=d.firstChild;m.appendChild(n);added.push(n);}"
+                "%s"
+                "window.scrollTo(0,document.body.scrollHeight);})()"
+                % (json.dumps(html, ensure_ascii=False),
+                   ('for(var i=0;i<added.length;i++){added[i].style.cssText="' + style + '";}'
+                    "requestAnimationFrame(function(){"
+                    "requestAnimationFrame(function(){"
+                    "for(var i=0;i<added.length;i++){"
+                    "added[i].style.opacity='1';"
+                    "added[i].style.transform='none';}"
+                    "});});") if animate else ""))
+
     def _rerender(self):
         """Render, coalescing bursts.
 
@@ -226,32 +269,30 @@ class ChatView(QWebEngineView):
             self._dom_count = now
             for role, text in fresh:
                 if role == "__raw__":
-                    js = ("(function(){var m=document.getElementById('messages');"
-                          "if(!m){return;}"
-                          "var d=document.createElement('div');"
-                          "d.innerHTML=%s;"
-                          "while(d.firstChild){m.appendChild(d.firstChild);}"
-                          "window.scrollTo(0,document.body.scrollHeight);})()"
-                          % json.dumps(text, ensure_ascii=False))
+                    html = text
                 else:
-                    js = ("(function(){var m=document.getElementById('messages');"
-                          "if(!m){return;}"
-                          "var d=document.createElement('div');"
-                          "d.innerHTML=%s;"
-                          "while(d.firstChild){m.appendChild(d.firstChild);}"
-                          "window.scrollTo(0,document.body.scrollHeight);})()"
-                          % json.dumps(self._message_html(role, text),
-                                       ensure_ascii=False))
-                self.page().runJavaScript(js)
+                    html = self._message_html(role, text)
+
+                animate = getattr(self, "_animate_next", False)
+                self._animate_next = False
+                self.page().runJavaScript(self._append_js(html, animate))
 
         from PySide6.QtCore import QTimer as _QTimer
         _QTimer.singleShot(0, go)
 
     # ------------------------------------------------------------- public API
-    def add(self, role, text):
+    def add(self, role, text, animate=False):
+        """Append one message.
+
+        `animate` marks the message for a brief entrance transition. It is
+        opt-in because only freshly typed user text benefits: replaying a session
+        or appending tool cards should not make the transcript twitch.
+        """
         if not text:
             return
         self._items.append((role, text))
+        if animate:
+            self._animate_next = True
         self._rerender()
 
     def add_tool(self, name, args_json, result):

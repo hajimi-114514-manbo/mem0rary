@@ -600,7 +600,37 @@ def _listener_exe(port):
         return pid, None
 
 
-def resident_key():
+# Resident-model lookups are expensive and called far more often than the state
+# changes: port_up costs 422 ms when nothing is listening (connection timeout),
+# and identifying the process spawns PowerShell (~1 s). on_send calls this on
+# every message, so the user waited for it before their own text appeared.
+#
+# 1.5 s is short enough that a model switch is reflected almost immediately and
+# long enough to collapse the burst of calls from a single UI action.
+_RESIDENT_TTL = 1.5
+_resident_cache = {"value": None, "ts": 0.0}
+
+
+def _recorded_active():
+    """The model key saved in active_model.json, without probing anything.
+
+    Separated from active_model() so resident_key() can consult the recorded
+    state without recursing back into itself.
+    """
+    try:
+        with open(STATE_PATH, encoding="utf-8") as f:
+            data = json.load(f)
+        key = data.get("active")
+        return key if key in MODELS else None
+    except Exception:
+        return None
+
+
+def _invalidate_resident():
+    _resident_cache["ts"] = 0.0
+
+
+def resident_key(force=False):
     """Which model spec currently owns its port, or None.
 
     Falls back to the recorded active model when the process cannot be identified,
@@ -610,6 +640,10 @@ def resident_key():
     # Group by port before probing. bonsai and qwen4 share 8090, and port_up
     # costs 422 ms when nothing is listening (connection timeout), so probing per
     # model paid that twice for a single answer.
+    now = time.time()
+    if not force and (now - _resident_cache["ts"]) < _RESIDENT_TTL:
+        return _resident_cache["value"]
+
     seen_ports = {}
     for key, spec in MODELS.items():
         port = spec["port"]
@@ -620,13 +654,19 @@ def resident_key():
         _pid, exe = _listener_exe(port)
         want = (spec.get("bin") or BIN)
         if exe and os.path.normcase(exe) == os.path.normcase(want):
+            _resident_cache.update(value=key, ts=now)
             return key
         # could not read the path: trust the recorded state rather than guess
         if not exe:
-            rec = active_model()
-            return rec if rec else key
+            # do not call active_model() here -- it delegates back to this
+            # function, which is what made status() pay for the probe twice
+            rec = _recorded_active()
+            result = rec if rec else key
+            _resident_cache.update(value=result, ts=now)
+            return result
         # a different build answered -- this spec is not the resident one
         continue
+    _resident_cache.update(value=None, ts=now)
     return None
 
 
