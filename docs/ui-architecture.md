@@ -191,6 +191,64 @@ def end_stream(self):
 
 所以折叠渲染再延一帧。
 
+#### 4. 复制按钮必须由 Python 写剪贴板
+
+**现象**：点代码块的「复制」，按钮变成「已复制」，粘贴出来是空的。
+
+两个独立缺陷叠在一起：
+
+**缺陷一：`document.execCommand('copy')` 在 QtWebEngine 里恒返回 False。**
+
+实测（读 `QClipboard` 验证）：
+
+```python
+v.page().runJavaScript("...execCommand('copy')...", lambda r: print(r))
+# 输出：False
+print(app.clipboard().text())
+# 输出：''            ← 剪贴板根本没变
+```
+
+按钮文字变了，剪贴板没变。**反馈存在，效果不存在**——这是最坏的一种失败，
+因为它会让人以为已经复制好了。
+
+**缺陷二：监听器只覆盖首屏。**
+
+```javascript
+document.querySelectorAll('.copybtn').forEach(b => b.addEventListener(...))
+```
+
+这行在页面加载时执行一次。之后流式追加的消息里的按钮**从未被绑定**。
+而回答基本都是流式到达的，所以实际影响面是「几乎所有代码块」。
+
+**修法**：把剪贴板写入移到 Python 侧。
+
+```javascript
+// 页面只记录，不复制
+window.__pending_copy = null;
+document.addEventListener('click', function (e) {
+    var b = /* 向上找 .copybtn */;
+    if (!b) return;
+    window.__pending_copy = b.getAttribute('data-code') || '';
+});
+```
+
+```python
+# ChatView 每 200ms 轮询一次
+def _drain_clipboard(self):
+    def got(value):
+        if value:
+            QApplication.clipboard().setText(value)
+    self.page().runJavaScript(
+        "(function(){var v=window.__pending_copy;"
+        "window.__pending_copy=null;return v;})()", got)
+```
+
+**为什么 200ms**：低于人能感知的延迟阈值；而且轮询只是一次 `runJavaScript`，
+不做任何 DOM 操作。
+
+**为什么用事件委托**：`_rebuild_page()` 在切换会话时替换所有节点，
+逐元素绑定的监听器会全部丢失——工具卡片的展开动效也踩过同一个坑。
+
 ---
 
 ## 五、窗口外观：Windows API 的实际限制
@@ -248,6 +306,55 @@ def nativeEvent(self, etype, message):
 
 **淡入顺序有要求**：先把隐藏的内容显示出来、`processEvents()` 让布局完成，
 **最后**才启动透明度动画。否则看到的是「空窗口变亮」。
+
+### 5.5 打开时窗口会被销毁重建（WebEngine 的隐性副作用）
+
+**现象**：启动时先闪出一个窗口，它消失，然后才是真正的窗口。
+
+**怎么查出来的**：这一条用任何 Qt 层面的检查都发现不了，因为窗口重建之后
+`winId()` 仍然有效，看起来一切正常。轮询 100ms 也抓不到——那个窗口只活了 48ms。
+必须用 Win32 的 `SetWinEventHook` 监听 `EVENT_OBJECT_CREATE / DESTROY / SHOW / HIDE`：
+
+```
+hwnd=73729508  CREATE → SHOW → HIDE → DESTROY    （活了 48ms）
+hwnd=73795044  CREATE → SHOW                      （真正的窗口）
+```
+
+**两个不同的句柄**。窗口被销毁并重建了，不是布局抖动，也不是动画问题。
+
+**根因**：`QWebEngineView` 惰性启动渲染进程。如果这个启动发生在窗口已经映射
+之后，Qt 会隐藏窗口并重建原生句柄，以便挂载合成器表面。最小复现：
+
+| 窗口内容 | 重建次数 |
+|---|---|
+| 只有 QLabel | 0 / 3 |
+| 含 QWebEngineView（不调 setHtml） | **3 / 3** |
+
+和 `setHtml`、透明度、动画都无关。
+
+**修法**：让引擎在窗口可见之前就开始渲染。
+
+```python
+w.setWindowOpacity(0.0)
+w.move(-32000, -32000)      # 移到任何显示器之外
+w.show()                    # 让引擎开始渲染
+while not w.chat._ready and elapsed < 1200:
+    qapp.processEvents()    # 实测 139 ms 就绪
+w.move(原位置)
+w.setWindowOpacity(1.0)
+```
+
+**两个试错方向，都记下来避免重来**：
+
+1. **把首次加载推迟到 showEvent 之后** → 更糟。引擎初始化往后挪，
+   重建照旧发生，只是时间点更靠后。
+2. **只泵事件循环、不映射窗口** → 引擎根本不启动。
+   实测 4001 轮事件处理只花了 34ms，`_ready` 仍是 False。
+
+**验证**：整个启动过程只有一个句柄（`CREATE → SHOW → HIDE → SHOW …`
+全在同一個 hwnd 上），且 900ms 后主窗口 `winId()` 未变。
+
+> 反复的 SHOW/HIDE 是移动窗口造成的，用户看不到；关键在于句柄从未改变。
 
 ---
 

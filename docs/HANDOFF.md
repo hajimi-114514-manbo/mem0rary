@@ -206,6 +206,60 @@ $ harness.py ask "列出 D:\Tools\bonsai-agent\src 下的 py 文件" -v
 
 配合幂等：同 key 同值不新建行。
 
+### 7. 长 tool 参数必须结构上不可能，而不是靠模型小心
+
+**现象**：偶发的整轮失败，界面上是
+
+```
+错误
+模型生成的工具参数不是合法 JSON，服务端拒绝执行。
+服务端原文：Failed to parse tool call arguments as JSON:
+  [json.exception.parse_error.101] ... invalid string: missing closing quote;
+  last read: '"from openai import OpenAI\n\nclient = OpenAI(\n base_url=...'
+```
+
+**为什么改客户端修不好**，三条理由，每条都实测过：
+
+1. **拒绝发生在服务端**。`json.exception.parse_error` 是 nlohmann/json（C++）的
+   异常类型，llama-server 用它解析请求。客户端拿到的是 HTTP 500，
+   `tool_calls` 根本没到，`_parse_tool_args` 一次都不会执行。
+
+2. **客户端修复只覆盖部分形态**。现有 `_parse_tool_args` 能处理未转义的内部引号、
+   含 `\n` 转义序列，但遇到「未闭合引号 + 真实换行」直接失败
+   （`Invalid control character`），因为它连 `json.loads` 那一关都过不去。
+
+3. **损坏的序列化结果无法可靠还原**。`{"cmd": "echo "hello"` 里那个引号
+   是内层字符串结束还是外层值结束？没有额外信息就判不出来。猜错可能把
+   `rm -rf /tmp` 拼成 `rm -rf /tmp/important`。
+
+**修法：让模型产生不出这种形状。**
+
+| 改动 | 内容 |
+|---|---|
+| `run_cmd` 长度守卫 | 超 400 字符直接拒绝，并给出替代路径 |
+| `write_file` 加 `lines` | 数组，一行一个元素，换行不进字符串 |
+| 新增 `run_script` | 命令只是一条路径，零引号零换行 |
+| 系统提示改流程 | 从「命令越简单越好」改成两步操作顺序 |
+
+**为什么阈值是 400**：400 字符大致是「还能塞下两个带引号的路径」的上限。
+再长就需要 heredoc 或多行脚本，而那正是失败率开始不是噪声的地方。
+
+**实测对照**（同一段真实 OpenAI 配置代码，296 字符）：
+
+| 路径 | 需要转义的字符 |
+|---|---|
+| `content` | 13 个（换行 9 + 引号 4） |
+| `lines` | **4 个**（只有引号，换行由数组表达） |
+
+两条路径写入的文件字节完全一致，所以改用 `lines` 没有任何表达力损失。
+
+**验证**：637 字符的命令被拦截且提示可执行；`run_script` 分别成功执行了
+一个 `.py`（带参数）和一个 `.ps1`。
+
+**局限（必须记下来）**：这降低发生率，不能根除。模型仍可能生成一条 300 字符
+、恰好含未转义引号的命令。真根治要改协议层——让 llama.cpp 支持从流式
+tool 输出里容错恢复——超出应用范围。
+
 ---
 
 ## 七、踩过的坑汇总
@@ -223,6 +277,9 @@ $ harness.py ask "列出 D:\Tools\bonsai-agent\src 下的 py 文件" -v
 | Codex SSE 缺 item 事件 | `OutputTextDelta without active item` | 补 `response.output_item.added` |
 | 工具扁平格式 | `Failed to parse tools: Missing tool function` | 包成 `{type, function:{name,...}}` |
 | **状态卡被多行污染** | `DONE` 只读到第一行，其余变成游离行 | `set_state` 强制 `_one_line()`，把换行压成空格 |
+| **tool 参数 JSON 被服务端拒绝** | 整轮丢失，客户端报 500 且拿不到 `tool_calls` | 长内容改走 `write_file(lines)` + `run_script`，`run_cmd` 限 400 字符 |
+| **`execCommand('copy')` 在 WebEngine 里无效** | 按钮显示「已复制」但剪贴板是空的 | JS 只记录待复制文本，Python 用 `QClipboard` 真正写入 |
+| **窗口打开时闪一下再出现** | 实际是原生句柄被销毁重建 | WebEngine 在窗口映射前完成首帧渲染（离屏预热） |
 
 ---
 
