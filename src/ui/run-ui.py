@@ -113,6 +113,29 @@ def main():
         QApplication.setHighDpiScaleFactorRoundingPolicy(
             Qt.HighDpiScaleFactorRoundingPolicy.PassThrough)
         qapp = QApplication(sys.argv)
+
+        # Qt's own translations, for the standard buttons in QMessageBox and
+        # QInputDialog.
+        #
+        # Without these the buttons read "&Yes" / "&No" / "OK" / "Cancel" in
+        # English regardless of the app's language: those strings come from Qt's
+        # translation catalogue, not from our code. The .qm files ship with
+        # PySide6, so this is a load rather than a dependency.
+        try:
+            from PySide6.QtCore import QLibraryInfo, QTranslator
+            _tr_dir = QLibraryInfo.path(QLibraryInfo.LibraryPath.TranslationsPath)
+            _translators = []
+            for _name in ("qtbase_zh_CN", "qt_zh_CN"):
+                _t = QTranslator(qapp)
+                if _t.load(os.path.join(_tr_dir, _name + ".qm")):
+                    qapp.installTranslator(_t)
+                    _translators.append(_t)   # keep a reference or it is GC'd
+            with open(LOGP, "a", encoding="utf-8") as _f:
+                _f.write("qt translations: %d loaded\n" % len(_translators))
+        except Exception as _e:
+            with open(LOGP, "a", encoding="utf-8") as _f:
+                _f.write("qt translations failed: %r\n" % (_e,))
+
         qapp.setStyleSheet(theme.qss())
 
         w = appmod.HarnessWindow(probe_resident_model=True)

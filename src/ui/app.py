@@ -71,6 +71,59 @@ class BgWorker(QThread):
             self.failed.emit(repr(e))
 
 
+def themed_input(parent, title, label, initial=""):
+    """Ask for one line of text in a dialog that follows the app theme.
+
+    QInputDialog.getText() is a static convenience that builds the dialog with the
+    platform style, so neither the QSS nor the dark palette reaches it: the title
+    bar came out white and the buttons read "OK"/"Cancel" in the system language.
+
+    Constructing a QDialog parented to the window is what makes the stylesheet
+    apply at all. The button labels are set explicitly because Qt's standard
+    buttons pick their text from Qt's own translations, not from ours.
+
+    Returns (text, accepted).
+    """
+    dlg = QDialog(parent)
+    dlg.setWindowTitle(title)
+    dlg.setMinimumWidth(360)
+
+    lay = QVBoxLayout(dlg)
+    lay.setContentsMargins(18, 16, 18, 14)
+    lay.setSpacing(10)
+
+    lab = QLabel(label)
+    lab.setWordWrap(True)
+    lay.addWidget(lab)
+
+    ed = QLineEdit(initial)
+    ed.selectAll()
+    lay.addWidget(ed)
+
+    row = QHBoxLayout()
+    row.addStretch(1)
+    b_ok = QPushButton("确定")
+    b_ok.setObjectName("accent")
+    b_cancel = QPushButton("取消")
+    row.addWidget(b_ok)
+    row.addWidget(b_cancel)
+    lay.addLayout(row)
+
+    out = {"text": None}
+
+    def accept():
+        out["text"] = ed.text()
+        dlg.accept()
+
+    b_ok.clicked.connect(accept)
+    b_cancel.clicked.connect(dlg.reject)
+    ed.returnPressed.connect(accept)
+
+    if dlg.exec() == QDialog.DialogCode.Accepted:
+        return out["text"] or "", True
+    return "", False
+
+
 # --------------------------------------------------------------------- pieces
 class Panel(QFrame):
     def __init__(self, title=None, parent=None):
@@ -988,10 +1041,10 @@ class HarnessWindow(QMainWindow):
             rec = wg.list_reviews()[idx]
             cur_key = rec.get("topic_key") or ""
 
-            key, ok = QInputDialog.getText(
+            key, ok = themed_input(
                 dlg, "批准写入",
                 "topic_key（格式 主语.维度，如 projectA.budget）：",
-                QLineEdit.EchoMode.Normal, cur_key)
+                cur_key)
             if not ok:
                 return
             res, err = wg.approve_review(idx, topic_key=key)
@@ -1509,9 +1562,8 @@ class HarnessWindow(QMainWindow):
             self.on_delete_session(sid, s.title)
 
     def on_rename_session(self, sid, current=""):
-        text, ok = QInputDialog.getText(
-            self, "重命名会话", "标题（留空则恢复自动标题）：",
-            QLineEdit.EchoMode.Normal, current)
+        text, ok = themed_input(
+            self, "重命名会话", "标题（留空则恢复自动标题）：", current)
         if not ok:
             return
         s = sess_mod.Session(sid)
