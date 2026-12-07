@@ -80,6 +80,34 @@ _SCHEMAS = [
     {
         "type": "function",
         "function": {
+            "name": "edit_file",
+            "description": ("精确替换文件里的一段原文。改已有文件优先用它，"
+                            "不必重写整个文件"),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "文件路径"},
+                    "old_string": {
+                        "type": "string",
+                        "description": ("要被替换的原文，按子串匹配（不必写缩进，"
+                                        "原有缩进会保留）。默认要求只出现一次"),
+                    },
+                    "new_string": {
+                        "type": "string",
+                        "description": "新内容。删除这段就给空字符串",
+                    },
+                    "replace_all": {
+                        "type": "boolean",
+                        "description": "old_string 出现多次时，是否全部替换",
+                    },
+                },
+                "required": ["path", "old_string", "new_string"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "read_file",
             "description": "读取文本文件",
             "parameters": {
@@ -356,6 +384,136 @@ def _read_file(args, ctx):
         return note + text
     except Exception as e:
         return "错误：%r" % e
+
+
+def _edit_file(args, ctx):
+    """Replace an exact snippet in a file.
+
+    write_file overwrites the whole file, so changing one character means
+    regenerating everything -- which costs tokens proportional to file size and
+    multiplies the chance of the JSON-escaping failure that already kills turns.
+    Editing by exact match touches only the lines that actually change.
+
+    Design choices that come from how this model behaves:
+
+      * old_string must appear EXACTLY ONCE unless replace_all is set. A model
+        that guesses at surrounding context would otherwise silently edit the
+        wrong occurrence, and that kind of damage is invisible until later.
+
+      * A miss is reported with the nearest lines, not just "not found". The
+        usual cause is whitespace: the model saw a re-formatted copy. Showing
+        what the file actually contains lets it retry correctly in one step.
+
+      * Matching is a plain substring test, so the model does not have to
+        reproduce indentation. Replacing "return 1" inside "    return 1" leaves
+        the leading spaces alone, which is what you want when the model is
+        editing a nested line it saw with different leading whitespace. The
+        trade-off is that a partial match is accepted rather than rejected;
+        requiring exact lines would reject most real edits for a reason the model
+        cannot see.
+
+      * Replacement text is never interpreted -- it is literal, including
+        backslashes and dollar signs.
+
+      * The file is read and written as UTF-8 with LF endings, matching
+        write_file, and the original line endings are preserved on write so a
+        CRLF file does not turn into a mixed-ending mess.
+    """
+    import difflib
+
+    path = (args.get("path") or "").strip()
+    old = args.get("old_string")
+    new = args.get("new_string")
+    replace_all = bool(args.get("replace_all"))
+
+    if not path:
+        return "错误：path 为空"
+    if old is None or old == "":
+        return ("错误：old_string 为空。要新建文件请用 write_file；"
+                "要整段替换请给出被替换的原文。")
+    if new is None:
+        return "错误：new_string 为空（要删除这段就给空字符串 ""）"
+
+    path = os.path.expandvars(os.path.expanduser(path))
+    if not os.path.isabs(path):
+        path = os.path.join(ctx.get("cwd") or os.getcwd(), path)
+    if not os.path.isfile(path):
+        return "错误：文件不存在 %s（要新建请用 write_file）" % path
+
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace", newline="") as f:
+            raw = f.read()
+    except Exception as e:
+        return "错误：读取失败 %r" % e
+
+    # Work on a normalised copy for matching so a CRLF file is still editable
+    # with the LF strings the model produces, but write back in the original
+    # style.
+    crlf = "\r\n" in raw
+    text = raw.replace("\r\n", "\n") if crlf else raw
+
+    count = text.count(old)
+    if count == 0:
+        # Give the model something to correct against: the closest region.
+        lines = text.splitlines()
+        best_i, best_r = -1, 0.0
+        probe = old.splitlines()[0] if old.splitlines() else old
+        for i, line in enumerate(lines):
+            r = difflib.SequenceMatcher(None, line, probe).ratio()
+            if r > best_r:
+                best_r, best_i = r, i
+        if best_i >= 0:
+            lo, hi = max(0, best_i - 2), min(len(lines), best_i + 3)
+            excerpt = "\n".join("%4d | %s" % (k + 1, lines[k])
+                                 for k in range(lo, hi))
+            return ("错误：old_string 在文件中找不到。\n"
+                    "最接近的位置在第 %d 行附近（相似度 %.0f%%）：\n%s\n\n"
+                    "常见原因：缩进、行尾空格、或制表符与空格不一致。"
+                    "请复制文件里的原文，或用 read_file 重新确认。"
+                    % (best_i + 1, best_r * 100, excerpt))
+        return "错误：old_string 在文件中找不到，且没有可参考的近似位置。"
+
+    if count > 1 and not replace_all:
+        return ("错误：old_string 在文件中出现 %d 次，无法确定改哪一处。\n"
+                "请把 old_string 扩展成包含上下文的唯一片段，"
+                "或者显式传 replace_all=true 全部替换。" % count)
+
+    if replace_all:
+        updated = text.replace(old, new)
+        n_changed = count
+    else:
+        updated = text.replace(old, new, 1)
+        n_changed = 1
+
+    out = updated.replace("\n", "\r\n") if crlf else updated
+    try:
+        with open(path, "w", encoding="utf-8", newline="") as f:
+            f.write(out)
+    except Exception as e:
+        return "错误：写入失败 %r" % e
+
+    # Report the delta so the model knows what landed without re-reading.
+    delta = len(updated) - len(text)
+    delta_s = ("+%d" % delta) if delta >= 0 else str(delta)
+    return ("已修改 %s（%d 处，%s 字符）\n"
+            "改动位置附近：\n%s"
+            % (path, n_changed, delta_s,
+               _context_after(updated, new, 3)))
+
+
+def _context_after(text, snippet, n):
+    """A few lines around the first occurrence, for the model's confirmation."""
+    if not snippet:
+        return "（纯删除）"
+    i = text.find(snippet)
+    if i < 0:
+        return "（已写入）"
+    lines = text.splitlines()
+    # line index of the snippet start
+    upto = text[:i].count("\n")
+    lo = max(0, upto - 1)
+    hi = min(len(lines), upto + snippet.count("\n") + 1 + n)
+    return "\n".join("%4d | %s" % (k + 1, lines[k]) for k in range(lo, hi))
 
 
 def _run_script(args, ctx):
@@ -751,6 +909,7 @@ _HANDLERS = {
     "run_script": _run_script,
     "read_file": _read_file,
     "write_file": _write_file,
+    "edit_file": _edit_file,
     "read_long_text": _read_long_text,
     "web_search": _web_search,
     "ask_user": _ask_user,

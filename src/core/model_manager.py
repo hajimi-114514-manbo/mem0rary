@@ -735,7 +735,13 @@ SETTINGS_PATH = os.path.join(BASE, "data", "settings.json")
 # `profile` picks the scene budget shape (general | novel); it lives here so the
 # choice survives restarts like the thinking level does.
 DEFAULT_SETTINGS = {"reasoning_mode": REASONING_MODE,
-                    "profile": "general"}
+                    "profile": "general",
+                    # Step budget for one task. 0 means "use the default from
+                    # core/steps.py" so a fresh install behaves as before this
+                    # setting existed. Raising it is deliberate: a step costs
+                    # 9-20 s on this card, so 60 steps of a stuck task is many
+                    # minutes of waiting.
+                    "max_steps": 0}
 
 
 def load_settings():

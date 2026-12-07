@@ -46,7 +46,8 @@ import darktitle                # noqa: E402
 import glassbackdrop            # noqa: E402
 import session as sess_mod      # noqa: E402
 import memory_store as mstore   # noqa: E402
-import model_manager            # noqa: E402
+import model_manager
+import steps            # noqa: E402
 from worker import TaskWorker   # noqa: E402
 
 
@@ -426,16 +427,10 @@ class HarnessWindow(QMainWindow):
         # slider would not be.
         tr = QHBoxLayout()
         tr.setSpacing(6)
-        lbl_ex = QLabel("思考")
-        lbl_ex.setObjectName("mute")
-        tr.addWidget(lbl_ex)
-        self.combo_reason = QComboBox()
-        tr.addWidget(self.combo_reason, 1)
-        mp.body.addLayout(tr)
-        # applied on selection: the mode travels in each request's
-        # chat_template_kwargs, so there is nothing to defer
-        self.combo_reason.currentIndexChanged.connect(self.on_reason_changed)
-        self._populate_reason_modes()
+        # The thinking and step controls used to sit here. They moved to the
+        # bottom action row: they apply per task, not per session, so they belong
+        # next to SEND rather than above the session list.
+
 
 
 
@@ -595,7 +590,37 @@ class HarnessWindow(QMainWindow):
         self.btn_pref.clicked.connect(self.on_preferences)
         tools_row.addWidget(self.btn_pref)
 
+        # Per-task controls live beside SEND, not in the side panel.
+        #
+        # Both apply to the NEXT task (the step budget) or to each request (the
+        # thinking mode), so they read as part of "how to run this", which is
+        # what the input row is. Keeping them in the model panel implied they
+        # were session-level model settings.
         tools_row.addStretch(1)
+
+        self.combo_reason = QComboBox()
+        self.combo_reason.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToContents)
+        self.combo_reason.setMinimumWidth(78)
+        self.combo_reason.setMaximumWidth(96)
+        self.combo_reason.setToolTip("思考等级：off 最快，xhigh 最准但占输出预算")
+        tools_row.addWidget(self.combo_reason)
+
+        self.combo_steps = QComboBox()
+        self.combo_steps.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToContents)
+        self.combo_steps.setMinimumWidth(72)
+        self.combo_steps.setMaximumWidth(92)
+        self.combo_steps.setToolTip(
+            "一个任务最多走多少步。每步约 9-20 秒，调高会让卡住的任务跑更久。"
+            "这不是 token 限制：短输出时 8K 窗口能撑 100 多步。")
+        tools_row.addWidget(self.combo_steps)
+
+        self.combo_reason.currentIndexChanged.connect(self.on_reason_changed)
+        self.combo_steps.currentIndexChanged.connect(self.on_steps_changed)
+        self._populate_reason_modes()
+        self._populate_steps()
+
         clay.addLayout(tools_row)
 
         inp = QHBoxLayout()
@@ -992,6 +1017,55 @@ class HarnessWindow(QMainWindow):
             combo.setToolTip("Qwen4 没有 medium 档；medium 映射为 high。")
         else:
             combo.setToolTip("")
+
+    # Step budgets offered in the UI. 10 is the default; the larger ones exist
+    # for tasks that legitimately need many tool calls (a batch of edits, a
+    # multi-file refactor). 60 is the hard ceiling in core/steps.py.
+    STEP_CHOICES = (10, 15, 20, 30, 40, 60)
+
+    def _task_steps(self):
+        """Step budget for the next task: the saved setting, else the default."""
+        try:
+            saved = model_manager.load_settings().get("max_steps") or 0
+            if saved:
+                return steps.resolve(int(saved))
+        except Exception:
+            pass
+        return steps.resolve()
+
+    def _populate_steps(self):
+        """Fill the step dropdown from the saved setting."""
+        combo = getattr(self, "combo_steps", None)
+        if combo is None:
+            return
+        cur = self._task_steps()
+        combo.blockSignals(True)
+        combo.clear()
+        for n in self.STEP_CHOICES:
+            combo.addItem("%d 步" % n, n)
+        idx = combo.findData(cur)
+        if idx < 0:
+            # a saved value outside the offered set: show it rather than
+            # silently changing what the user configured
+            combo.addItem("%d 步" % cur, cur)
+            idx = combo.count() - 1
+        combo.setCurrentIndex(idx)
+        combo.blockSignals(False)
+
+    def on_steps_changed(self, _index=None):
+        """Persist the step budget as soon as it is picked."""
+        self.note_activity()
+        combo = getattr(self, "combo_steps", None)
+        if combo is None:
+            return
+        n = combo.currentData()
+        if not n:
+            return
+        try:
+            model_manager.save_settings(max_steps=int(n))
+        except Exception:
+            pass
+        self.set_status("步数上限: %d（下个任务生效）" % int(n))
 
     def on_reason_changed(self, _index=None):
         """Persist the thinking mode as soon as it is picked."""
@@ -1807,7 +1881,7 @@ class HarnessWindow(QMainWindow):
         self.set_busy(True)
 
         self.worker = TaskWorker(task_full, session_id=self.session_id,
-                                 cwd=os.getcwd(), max_steps=10,
+                                 cwd=os.getcwd(), max_steps=self._task_steps(),
                                  profile="general")
         # Bind every content signal to the session this task belongs to.
         #

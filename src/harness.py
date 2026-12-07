@@ -31,6 +31,7 @@ sys.path.insert(0, os.path.join(HERE, "memory"))
 sys.path.insert(0, os.path.join(HERE, "tools"))
 
 import session as sess_mod
+import steps
 import pruner
 import memory_store as mstore
 import tool_registry
@@ -48,7 +49,10 @@ def server_url():
     url = model_manager.base_url()
     return url[:-3] if url else "http://127.0.0.1:8090"
 MODEL = os.environ.get("BONSAI_MODEL", "bonsai")
-MAX_STEPS = int(os.environ.get("BONSAI_MAX_STEPS", "10"))
+# One source of truth: core/steps.py. It reads BONSAI_MAX_STEPS and clamps
+# to a sane range. It used to be a literal here while the GUI had its own,
+# so the env var only affected the CLI.
+MAX_STEPS = steps.resolve()
 
 # ---------------------------------------------------------------- system prompt
 # Budget target: under 300 tokens. State and memory are injected separately, so

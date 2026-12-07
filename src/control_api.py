@@ -56,6 +56,7 @@ import memory_store as mstore   # noqa: E402
 import model_manager            # noqa: E402
 import tool_registry
 import toolargs
+import steps
 import activity            # noqa: E402
 
 PORT = int(os.environ.get("BONSAI_CTL_PORT", "8099"))
@@ -147,7 +148,8 @@ def do_task(job):
     import urllib.request
     task = job.params.get("task") or ""
     cwd = job.params.get("cwd") or os.getcwd()
-    max_steps = int(job.params.get("max_steps") or 10)
+    # steps.resolve honours an explicit value, then BONSAI_MAX_STEPS, then 10.
+    max_steps = steps.resolve(job.params.get("max_steps"))
 
     base = model_manager.base_url()
     if not base:
