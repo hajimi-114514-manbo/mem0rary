@@ -563,14 +563,20 @@ class TaskWorker(QThread):
             "你是本地编码代理，运行在 4K 窗口里。只依据注入的 [STATE]/[MEM] 保持连续。\n"
             "一次只做一步。需要动手就调用工具，不要先长篇解释。\n"
             "改文件前先 read_file。命令失败先读错误输出再重试。\n"
-            # Tool arguments are serialised as JSON, so a command containing quotes
-            # or backslashes has to survive two layers of escaping. The most common
-            # hard failure observed is the server rejecting the call outright:
-            #   Failed to parse tool call arguments as JSON: missing closing quote
-            # which costs a whole turn. Telling the model to keep commands simple
-            # is cheaper than retrying.
-            "命令越简单越好：先用最短的形式跑通，再加参数。\n"
-            "命令里避免嵌套引号和反斜杠，需要时先写成脚本再执行。\n"
+            # Tool arguments are serialised as JSON, so anything containing
+            # quotes or newlines has to survive two layers of escaping. The hard
+            # failure is the SERVER rejecting the call before the client sees it
+            # (nlohmann/json parse_error, HTTP 500), which costs a whole turn and
+            # cannot be repaired client-side.
+            #
+            # The instruction is now a concrete procedure rather than "be
+            # careful", because a vague warning was measurably not enough: the
+            # failure still happened whenever the model decided to write a
+            # multi-line script inline.
+            "写代码或长命令时，走这条路径，不要内联：\n"
+            "  1. write_file 用 lines 数组（一行一个元素，不用写 \\n）保存 .py/.ps1\n"
+            "  2. run_script 执行这个文件\n"
+            "run_cmd 只用于单行短命令（上限 400 字符），超过会被拒绝。\n"
             "任务完成时调用 final_answer 提交结论。输出简短，中文。",
             "[STATE] " + state_line,
         ]

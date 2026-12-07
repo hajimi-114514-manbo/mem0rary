@@ -10,6 +10,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 
 import pruner
 import reader as reader_mod
@@ -59,6 +60,26 @@ _SCHEMAS = [
     {
         "type": "function",
         "function": {
+            "name": "run_script",
+            "description": ("执行已有脚本文件（.ps1/.py/.bat）。"
+                            "命令里要写引号或换行时，先 write_file 再用它"),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "脚本路径"},
+                    "args": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "可选，传给脚本的参数",
+                    },
+                },
+                "required": ["path"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "read_file",
             "description": "读取文本文件",
             "parameters": {
@@ -74,14 +95,25 @@ _SCHEMAS = [
         "type": "function",
         "function": {
             "name": "write_file",
-            "description": "写入文件（覆盖或新建）",
+            "description": ("写入文件（覆盖或新建）。长内容用 lines 数组："
+                            "一行一个元素，不必在字符串里写换行"),
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "path": {"type": "string"},
-                    "content": {"type": "string"},
+                    "path": {"type": "string", "description": "文件路径"},
+                    "content": {
+                        "type": "string",
+                        "description": "完整内容。短内容用这个",
+                    },
+                    "lines": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": ("按行的内容，一行一个元素。"
+                                        "写代码优先用这个，换行由数组表达，"
+                                        "不必转义 \\n"),
+                    },
                 },
-                "required": ["path", "content"],
+                "required": ["path"],
             },
         },
     },
@@ -215,10 +247,34 @@ def schemas():
 
 
 # --------------------------------------------------------------------- tools
+# A long command is the single most reliable predictor of a JSON tool-call
+# failure. The model has to serialise the whole thing into one JSON string, and
+# Python code contains quotes, backslashes and newlines that must survive two
+# layers of escaping. When it gets that wrong the SERVER rejects the call before
+# the client ever sees it (nlohmann/json parse_error, HTTP 500), so no client-side
+# repair can run -- the turn is simply lost.
+#
+# 400 characters is roughly where the failure rate stops being noise: a one-liner
+# with two quoted paths still fits, while anything that needs a heredoc or a
+# multi-line script does not. The message is actionable rather than a bare
+# refusal, because a refusal the model cannot act on just wastes another turn.
+CMD_SOFT_LIMIT = 400
+
+
 def _run_cmd(args, ctx):
     cmd = (args.get("cmd") or "").strip()
     if not cmd:
         return "错误：cmd 为空"
+    if len(cmd) > CMD_SOFT_LIMIT:
+        return (
+            "错误：命令过长（%d 字符，上限 %d）。\n"
+            "长命令要把引号、反斜杠、换行都塞进 JSON 字符串，"
+            "模型很容易序列化出错，而服务端会直接拒绝整轮调用。\n"
+            "改用这个顺序：\n"
+            "  1. write_file 写一个 .ps1 或 .py 脚本（content 可以用 lines 数组，一行一个元素）\n"
+            "  2. run_script 执行它\n"
+            "这样命令只是一条路径，不含引号和换行。"
+            % (len(cmd), CMD_SOFT_LIMIT))
     cwd = ctx.get("cwd") or os.getcwd()
     if not os.path.isdir(cwd):
         cwd = os.getcwd()
@@ -302,13 +358,92 @@ def _read_file(args, ctx):
         return "错误：%r" % e
 
 
+def _run_script(args, ctx):
+    """Run an existing script file, so the command line stays a bare path.
+
+    This is the counterpart to the length guard in _run_cmd. Anything that would
+    need quotes, backslashes or newlines on the command line goes into a file
+    first, and the command becomes `run_script({"path": "..."})` -- a JSON string
+    with no escapes at all.
+
+    The interpreter follows the extension: .ps1 through PowerShell (bypassing the
+    execution policy, which is what would otherwise block it), .py through the
+    current Python, .bat/.cmd through cmd.exe. Anything else is rejected rather
+    than guessed, because guessing wrong on an interpreter can execute a file
+    twice.
+    """
+    path = (args.get("path") or "").strip()
+    if not path:
+        return "错误：path 为空"
+
+    path = os.path.expandvars(os.path.expanduser(path))
+    cwd = ctx.get("cwd") or os.getcwd()
+    if not os.path.isabs(path):
+        path = os.path.join(cwd, path)
+    if not os.path.isfile(path):
+        return "错误：文件不存在 %s（先用 write_file 写它）" % path
+
+    ext = os.path.splitext(path)[1].lower()
+    if ext == ".ps1":
+        argv = ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass",
+                "-File", path]
+    elif ext == ".py":
+        argv = [sys.executable, path]
+    elif ext in (".bat", ".cmd"):
+        argv = ["cmd.exe", "/c", path]
+    else:
+        return ("错误：不认识的后缀 %s。支持 .ps1 / .py / .bat / .cmd，"
+                "其他类型请用 run_cmd" % (ext or "(无后缀)"))
+
+    extra = args.get("args")
+    if isinstance(extra, list):
+        argv.extend(str(x) for x in extra)
+
+    try:
+        p = subprocess.run(argv, capture_output=True, text=True,
+                           encoding="utf-8", errors="replace",
+                           timeout=SHELL_TIMEOUT, cwd=cwd or None,
+                           **_spawn_kwargs())
+        parts = []
+        out = (p.stdout or "").strip()
+        err = (p.stderr or "").strip()
+        if out:
+            parts.append(out)
+        if err:
+            parts.append("[stderr]\n" + err)
+        body = "\n".join(parts) if parts else "(无输出)"
+        if p.returncode != 0:
+            body = "[exit %d]\n%s" % (p.returncode, body)
+        return body
+    except subprocess.TimeoutExpired:
+        return "错误：脚本超时（%d 秒）" % SHELL_TIMEOUT
+    except Exception as e:
+        return "错误：%r" % e
+
+
 def _write_file(args, ctx):
     path = (args.get("path") or "").strip()
+    # `lines` is the low-risk way to write code.
+    #
+    # A whole file in one `content` string means every quote, backslash and
+    # newline has to survive JSON escaping in a single generated token stream,
+    # and a mistake anywhere in it kills the call on the server side. An array of
+    # lines moves the newlines out of the string entirely -- each element is one
+    # line, so the model only has to escape line-local quotes.
+    #
+    # content still wins when both are given: an explicit full body is a
+    # deliberate choice and should not be silently reformatted.
+    lines = args.get("lines")
     content = args.get("content")
+    if content is None and isinstance(lines, list):
+        content = "\n".join("" if x is None else str(x) for x in lines)
+        if lines and not content.endswith("\n"):
+            content += "\n"
+
     if not path:
         return "错误：path 为空"
     if content is None:
-        return "错误：content 为空"
+        return "错误：content 为空（也可以给 lines 数组，一行一个元素）"
     path = os.path.expandvars(os.path.expanduser(path))
     if not os.path.isabs(path):
         path = os.path.join(ctx.get("cwd") or os.getcwd(), path)
@@ -613,6 +748,7 @@ def _final_answer(args, ctx):
 
 _HANDLERS = {
     "run_cmd": _run_cmd,
+    "run_script": _run_script,
     "read_file": _read_file,
     "write_file": _write_file,
     "read_long_text": _read_long_text,
