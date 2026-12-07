@@ -688,6 +688,22 @@ class HarnessWindow(QMainWindow):
         # would contain it, so the cached backdrop has to be rebuilt. Polling the
         # Z-order is cheap (enumeration only, no pixels), and the check itself
         # short-circuits unless the covering set actually changed.
+        # Resolve the layout before the window is shown.
+        #
+        # Qt does not lay out invisible widgets. Without this, QSplitter reports
+        # sizes() == (0, 0) until the first frame after show(), at which point it
+        # snaps to (300, 1001) -- the left column appears to pop into existence
+        # and everything shifts. Forcing the geometry pass here means the very
+        # first painted frame is already the final one.
+        #
+        # setSizes is explicit rather than relying on minimumWidth: the splitter
+        # has no stored sizes, so activation alone would still leave the split
+        # position to be decided at show time.
+        try:
+            self._resolve_layout_early()
+        except Exception:
+            pass
+
         # Install the fade effect BEFORE the first paint. If it is installed
         # inside showEvent, the window already painted one fully-opaque frame and
         # then snapped to 0 -- a visible flash, and the same class of bug as the
@@ -695,6 +711,31 @@ class HarnessWindow(QMainWindow):
         self._reveal_preinstall()
 
         self._kick_snapshot()
+
+    def _resolve_layout_early(self):
+        """Force the layout pass that Qt defers until the widget is visible."""
+        # Two passes. The first sizes the central widget; the second is needed
+        # because the centre column contains a QWebEngineView whose height feeds
+        # back into the splitter -- one activate() left the split at (300, 321)
+        # instead of its final (300, 1001), which is still a visible jump.
+        # adjustSize() gives the window its final geometry first so the numbers
+        # the splitter computes are the ones it will keep.
+        cw = self.centralWidget()
+        if cw is not None:
+            cw.resize(self.size())
+
+        for _ in range(2):
+            lay = self.centralWidget().layout()
+            if lay is not None:
+                lay.activate()
+            split = self.findChild(QSplitter)
+            if split is not None:
+                total = max(600, self.width() - 20)   # outer margins are 10+10
+                left_w = 300                           # left's minimumWidth
+                split.setSizes([left_w, max(1, total - left_w)])
+                sl = split.layout()
+                if sl is not None:
+                    sl.activate()
 
     def _reveal_preinstall(self):
         """Set the side column's opacity to 0 before the window is first painted.
