@@ -330,6 +330,68 @@ class TaskWorker(QThread):
             self.status.emit("上下文超限，已归档 %d 字符的工具输出" % len(content))
 
     @staticmethod
+    def _escape_control_chars(text):
+        """Escape raw newlines/tabs that appear INSIDE a JSON string value.
+
+        JSON allows whitespace between tokens, so a newline between `,` and the
+        next key is fine. A newline inside a string is not -- it must be written
+        `\n`. The model writes long text (a list of word problems, a code block)
+        with real line breaks in it, and the server rejects the whole request with
+        "Invalid control character" at whatever line that happened on.
+
+        This is deterministic, unlike the quote repair: there is no ambiguity
+        about whether a newline inside a string is meant literally. Only positions
+        where `in_str` is true are rewritten, so structure whitespace is preserved
+        as written.
+
+        Returns (text, changed).
+        """
+        out = []
+        i = 0
+        n = len(text)
+        in_str = False
+        esc = False
+        changed = False
+
+        while i < n:
+            ch = text[i]
+            if esc:
+                out.append(ch)
+                esc = False
+                i += 1
+                continue
+            if ch == "\\":
+                out.append(ch)
+                esc = True
+                i += 1
+                continue
+            if ch == '"':
+                in_str = not in_str
+                out.append(ch)
+                i += 1
+                continue
+            if in_str:
+                if ch == "\n":
+                    out.append("\\n")
+                    changed = True
+                    i += 1
+                    continue
+                if ch == "\r":
+                    # drop it: \r\n would otherwise become \n\n
+                    i += 1
+                    changed = True
+                    continue
+                if ch == "\t":
+                    out.append("\\t")
+                    changed = True
+                    i += 1
+                    continue
+            out.append(ch)
+            i += 1
+
+        return "".join(out), changed
+
+    @staticmethod
     def _escape_inner_quotes(text):
         """Escape bare double quotes that sit inside a JSON string value.
 
@@ -783,20 +845,43 @@ class TaskWorker(QThread):
                 raw = fn.get("arguments") or ""
                 if not raw:
                     continue
-                fixed, changed = self._py_literal_to_json(raw)
-                if not changed:
-                    fixed = raw
-                # the quote-repair pass: escape bare quotes inside string values
+                # Three passes, cheapest and most certain first. Each is
+                # accepted only if json.loads confirms the result, so a pass that
+                # does not help can never make things worse.
+                #
+                #   1. raw newlines inside strings  (deterministic)
+                #   2. Python literal -> JSON      (deterministic)
+                #   3. bare inner quotes           (heuristic)
+                # Each pass is applied in order, and every pass gets a chance
+                # even when the one before it did not produce valid JSON on its
+                # own. Requiring validity after each pass was wrong: the quote
+                # pass alone still leaves raw newlines inside strings (invalid),
+                # and it reports "no change" if run again, so the chain stopped
+                # before the control-char pass could finish the job.
+                #
+                # Order matters: quotes are converted first so the control-char
+                # pass can track string boundaries via double quotes only.
+                fixed = raw
+                for _pass in (
+                    TaskWorker._py_literal_to_json,
+                    TaskWorker._escape_control_chars,
+                    TaskWorker._escape_inner_quotes,
+                ):
+                    try:
+                        json.loads(fixed)
+                        break                      # nothing left to fix
+                    except Exception:
+                        pass
+                    try:
+                        candidate, did = _pass(fixed)
+                    except Exception:
+                        continue
+                    if did and candidate != fixed:
+                        fixed = candidate
                 try:
                     json.loads(fixed)
                 except Exception:
-                    escaped = TaskWorker._escape_inner_quotes(fixed)
-                    if escaped != fixed:
-                        try:
-                            json.loads(escaped)
-                            fixed = escaped
-                        except Exception:
-                            pass
+                    fixed = raw          # nothing worked; keep the original
                 if fixed != raw:
                     fn["arguments"] = fixed
                     c["function"] = fn
