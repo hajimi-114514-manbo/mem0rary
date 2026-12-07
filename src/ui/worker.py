@@ -213,6 +213,15 @@ class TaskWorker(QThread):
                 if chunk.get("usage"):
                     usage = chunk["usage"]
 
+                # timings is a TOP-LEVEL field of the final chunk, not inside
+                # usage. Reading it from usage meant every record silently fell
+                # back to client-derived timings, which is why the first real
+                # measurements all reported source=derived despite the server
+                # sending everything.
+                if chunk.get("timings"):
+                    usage = dict(usage)
+                    usage["timings"] = chunk["timings"]
+
                 # stamp the first visible token for TTFT
                 if chunk.get("choices"):
                     for _c in chunk["choices"]:

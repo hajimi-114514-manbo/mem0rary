@@ -80,6 +80,14 @@ class RequestTimer:
         decode_ms = timings.get("predicted_ms")
         prompt_per_sec = timings.get("prompt_per_second")
         decode_per_sec = timings.get("predicted_per_second")
+        # speculative decoding acceptance. llama-server reports how many draft
+        # tokens were proposed and how many the main model accepted; the ratio is
+        # the only honest measure of whether ngram-mod is helping on THIS content.
+        # A low ratio means the speculation is pure overhead.
+        draft_n = timings.get("draft_n")
+        draft_ok = timings.get("draft_n_accepted")
+        prompt_n = timings.get("prompt_n")
+        cached_n = timings.get("cache_n")
         source = "server"
 
         if prompt_eval_ms is None and ttft_ms is not None:
@@ -106,6 +114,12 @@ class RequestTimer:
             "decode_tok_per_sec": round(decode_per_sec, 2) if decode_per_sec else None,
             "retrieval_ms": round(self.retrieval_ms, 1) if self.retrieval_ms else None,
             "timing_source": source,
+            "draft_n": draft_n,
+            "draft_accepted": draft_ok,
+            "draft_accept_rate": (
+                round(draft_ok / draft_n, 3)
+                if draft_n else None),
+            "cached_tokens": cached_n,
         }
         if note:
             rec["note"] = str(note)[:120]
@@ -188,6 +202,30 @@ def report(path=None):
     print()
     print("  %-22s %10s" % ("prompt 吞吐", "%.1f tok/s" % avg([r.get("prompt_tok_per_sec") for r in items])))
     print("  %-22s %10s" % ("decode 吞吐", "%.1f tok/s" % avg([r.get("decode_tok_per_sec") for r in items])))
+
+    # 投机解码的接受率——决定 ngram-mod 在这一轮是否真的有用
+    drafts = [r.get("draft_n") for r in items if r.get("draft_n")]
+    if drafts:
+        proposed = sum(drafts)
+        accepted = sum(r.get("draft_accepted") or 0 for r in items)
+        rate = accepted / proposed if proposed else 0.0
+        print()
+        print("  %-22s %10d" % ("投机草稿数", proposed))
+        print("  %-22s %10d" % ("被接受数", accepted))
+        print("  %-22s %9.1f%%" % ("接受率", rate * 100))
+        if rate < 0.3:
+            print("  → 接受率偏低，投机解码对这批内容基本是开销")
+        elif rate > 0.9:
+            print("  → 接受率接近 100%%：输出与之前某次几乎完全相同，")
+            print("    此时提速可达数倍（实测 27.7 → 92.2 tok/s）。")
+            print("    这不是「重复输出有收益」，而是「完全相同的输出」")
+        elif rate > 0.6:
+            print("  → 接受率高，投机解码在这批内容上确实有效")
+    else:
+        print()
+        print("  %-22s %10s" % ("投机草稿数", "0（未触发）"))
+        print("  → 这批请求没有产生草稿，ngram-mod 完全未生效")
+
     print()
 
     # 关键判断：prompt eval 占比
