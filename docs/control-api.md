@@ -9,6 +9,76 @@
 
 外部代理（DSH 等）用它完全操控 Bonsai Harness。
 
+## 文件检索：接 Everything 的索引
+
+`find_files` 工具用 Everything 的全盘索引（本机 273 万条），查询是毫秒级。
+比让模型用 `run_cmd` 扫目录快两个数量级，而且不依赖它猜对起始目录。
+
+### 为什么不是「拆 Everything 的代码」
+
+`D:\Tools\Everything` 里只有 `Everything.exe`（2.2 MB 原生 x64 二进制）、
+语言包和卸载器，**没有源码**。反编译 2.2 MB 的 MSVC 原生二进制成本极高，
+而它的 HTTP 接口已经够用。
+
+许可证是 MIT（`Copyright (c) 2021 voidtools`），允许修改与再分发，
+但反编译在这个场景里没有收益。
+
+### 启用 HTTP 服务（一次性）
+
+Everything 1.4 默认只开 GUI，所有查询通道都是关的。改配置前**必须先退出**
+Everything —— 它退出时会覆写 ini。
+
+```ini
+; %APPDATA%\Everything\Everything.ini
+http_server_enabled=1
+http_server_port=8089
+```
+
+改完重启 Everything。端口用 8089 是为了避开 80 的占用；可以用环境变量
+`EVERYTHING_HTTP_PORT` 覆盖。
+
+### 接口细节（都是实测的）
+
+```http
+GET http://127.0.0.1:8089/?search=<q>&json=1&count=20&path_column=1
+```
+
+| 参数 | 说明 |
+|---|---|
+| `search` | 查询串，支持 Everything 原生语法 |
+| `json=1` | 必需，否则返回 HTML |
+| `count` | 最多几条 |
+| `path_column=1` | **必需**，否则只返回 `name`，没有 `path` |
+| `path=` | **无效**（实测），目录限定要写进 search |
+
+目录限定的正确写法是把路径拼在查询前面，用空格分隔：
+
+```
+search=D:\Tools\bonsai-agent\src\core *.py
+```
+
+### 常见坑
+
+| 现象 | 原因 |
+|---|---|
+| `totalResults: 0` 但索引有数据 | 刚重启，索引还在建。等 1-2 分钟 |
+| 查询有结果但没有 `path` 字段 | 少了 `path_column=1` |
+| `path=` 参数完全没效果 | 1.4 不支持，必须写进 search |
+| 连接超时而不是拒绝 | 配置没生效，检查是否重启了 Everything |
+
+### 索引状态自查
+
+```powershell
+# 服务在不在
+Get-Service -Name 'Everything*'
+# 索引文件多大（本机 115 MB ≈ 273 万条）
+(Get-Item "$env:LOCALAPPDATA\Everything\Everything.db").Length
+# 服务能不能查
+(Invoke-RestMethod "http://127.0.0.1:8089/?search=*&json=1&count=1").totalResults
+```
+
+---
+
 ## DSH 直连（最快的一条路）
 
 DSH 里最省事的做法是让一个脚本去调 HTTP，而不是去折腾 socket。

@@ -13,6 +13,7 @@ import subprocess
 import sys
 
 import pruner
+import everything as es
 import reader as reader_mod
 import narrative as nv
 
@@ -105,6 +106,7 @@ _SCHEMAS = [
             },
         },
     },
+    es.SCHEMA,
     {
         "type": "function",
         "function": {
@@ -292,7 +294,7 @@ _SCHEMAS = [
 # reads, writes and runs something, so keeping those inline avoids a list_tools
 # round trip -- and a round trip is 9-20 s on this card, far more expensive than
 # the ~400 tokens it saves.
-RESIDENT = ("read_file", "write_file", "edit_file",
+RESIDENT = ("read_file", "write_file", "edit_file", "find_files",
             "run_cmd", "run_script", "final_answer")
 
 FOLDED = {
@@ -394,6 +396,18 @@ def expand(name, args, ctx):
     names = ", ".join(spec["tools"])
     return ("已展开 %s 组：%s。\n%s\n这些工具的完整定义从下一步开始出现在请求里。"
             % (group, names, spec["desc"]), group)
+
+
+def _find_files(args, ctx):
+    """Find files across the disk via the Everything index.
+
+    Why this rather than globbing: Everything already holds an index of every
+    file on C: and D: (2.7M entries here), so a search is a few milliseconds and
+    does not depend on the model guessing which directory to start from. The
+    alternative -- walking directories in run_cmd -- is seconds per call and
+    misses anything outside the guessed root.
+    """
+    return es.find_files(args, ctx)
 
 
 def _run_cmd(args, ctx):
@@ -1015,6 +1029,7 @@ _HANDLERS = {
     "run_cmd": _run_cmd,
     "run_script": _run_script,
     "read_file": _read_file,
+    "find_files": _find_files,
     "write_file": _write_file,
     "edit_file": _edit_file,
     "read_long_text": _read_long_text,
